@@ -58,7 +58,8 @@ object Mp4DubbingMuxer {
             // Prepare AAC audio encoder
             val aacFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, wavSampleRate, 1).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                val targetBitrate = if (wavSampleRate <= 16000) 64_000 else 128_000
+                setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
             }
             aacEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
@@ -74,7 +75,6 @@ object Mp4DubbingMuxer {
             // Encode first few frames until AAC MediaCodec emits INFO_OUTPUT_FORMAT_CHANGED so we can add audio track & start muxer
             val pcmRaf = RandomAccessFile(dubbedWavFile, "r")
             val totalPcmBytes = (dubbedWavFile.length() - 44L).coerceAtLeast(0L)
-            pcmRaf.seek(44L)
             var bytesReadSoFar = 0L
             var totalSamplesFed = 0L
             var inputEos = false
@@ -83,64 +83,81 @@ object Mp4DubbingMuxer {
             val encodedAudioSamples = ArrayList<Pair<ByteArray, MediaCodec.BufferInfo>>()
 
             val readChunk = ByteArray(2048)
-            while (!outputEos) {
-                if (!inputEos) {
-                    val inIdx = aacEncoder.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) {
-                        val inBuf = aacEncoder.getInputBuffer(inIdx)!!
-                        inBuf.clear()
-                        val maxToRead = minOf(readChunk.size, inBuf.remaining())
-                        val n = if (bytesReadSoFar < totalPcmBytes) {
-                            pcmRaf.read(readChunk, 0, minOf(maxToRead.toLong(), totalPcmBytes - bytesReadSoFar).toInt())
-                        } else {
-                            -1
-                        }
-                        if (n <= 0) {
-                            aacEncoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputEos = true
-                        } else {
-                            inBuf.put(readChunk, 0, n)
-                            val ptsUs = (totalSamplesFed * 1_000_000L) / wavSampleRate
-                            aacEncoder.queueInputBuffer(inIdx, 0, n, ptsUs, 0)
-                            bytesReadSoFar += n
-                            totalSamplesFed += n / 2L
-                        }
-                    }
-                }
-
-                val outIdx = aacEncoder.dequeueOutputBuffer(encoderInfo, 10_000)
-                when {
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        if (!muxerStarted) {
-                            muxAudioTrack = muxer.addTrack(aacEncoder.outputFormat)
-                            muxer.start()
-                            muxerStarted = true
-                        }
-                    }
-                    outIdx >= 0 -> {
-                        val outBuf = aacEncoder.getOutputBuffer(outIdx)!!
-                        if ((encoderInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encoderInfo.size > 0) {
-                            outBuf.position(encoderInfo.offset)
-                            outBuf.limit(encoderInfo.offset + encoderInfo.size)
-                            val copyBytes = ByteArray(encoderInfo.size)
-                            outBuf.get(copyBytes)
-                            val copyInfo = MediaCodec.BufferInfo().apply {
-                                set(0, encoderInfo.size, encoderInfo.presentationTimeUs, encoderInfo.flags)
-                            }
-                            if (muxerStarted) {
-                                muxer.writeSampleData(muxAudioTrack, ByteBuffer.wrap(copyBytes), copyInfo)
+            var stallCount = 0
+            try {
+                pcmRaf.seek(44L)
+                while (!outputEos && stallCount < 250) {
+                    var madeProgress = false
+                    if (!inputEos) {
+                        val inIdx = aacEncoder.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            madeProgress = true
+                            val inBuf = aacEncoder.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                inBuf.clear()
+                                val maxToRead = minOf(readChunk.size, inBuf.remaining())
+                                val n = if (bytesReadSoFar < totalPcmBytes) {
+                                    pcmRaf.read(readChunk, 0, minOf(maxToRead.toLong(), totalPcmBytes - bytesReadSoFar).toInt())
+                                } else {
+                                    -1
+                                }
+                                if (n <= 0) {
+                                    aacEncoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    inputEos = true
+                                } else {
+                                    inBuf.put(readChunk, 0, n)
+                                    val ptsUs = (totalSamplesFed * 1_000_000L) / wavSampleRate
+                                    aacEncoder.queueInputBuffer(inIdx, 0, n, ptsUs, 0)
+                                    bytesReadSoFar += n
+                                    totalSamplesFed += n / 2L
+                                }
                             } else {
-                                encodedAudioSamples += copyBytes to copyInfo
+                                aacEncoder.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                             }
                         }
-                        aacEncoder.releaseOutputBuffer(outIdx, false)
-                        if ((encoderInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            outputEos = true
+                    }
+
+                    val outIdx = aacEncoder.dequeueOutputBuffer(encoderInfo, 10_000)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            madeProgress = true
+                            if (!muxerStarted) {
+                                muxAudioTrack = muxer.addTrack(aacEncoder.outputFormat)
+                                muxer.start()
+                                muxerStarted = true
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            madeProgress = true
+                            val outBuf = aacEncoder.getOutputBuffer(outIdx)
+                            if (outBuf != null && (encoderInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encoderInfo.size > 0) {
+                                outBuf.position(encoderInfo.offset)
+                                outBuf.limit(encoderInfo.offset + encoderInfo.size)
+                                val copyBytes = ByteArray(encoderInfo.size)
+                                outBuf.get(copyBytes)
+                                val copyInfo = MediaCodec.BufferInfo().apply {
+                                    set(0, encoderInfo.size, encoderInfo.presentationTimeUs, encoderInfo.flags)
+                                }
+                                if (muxerStarted) {
+                                    muxer.writeSampleData(muxAudioTrack, ByteBuffer.wrap(copyBytes), copyInfo)
+                                } else {
+                                    encodedAudioSamples += copyBytes to copyInfo
+                                }
+                            }
+                            aacEncoder.releaseOutputBuffer(outIdx, false)
+                            if ((encoderInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                outputEos = true
+                            }
                         }
                     }
+                    if (madeProgress) stallCount = 0 else stallCount++
+                }
+            } finally {
+                try {
+                    pcmRaf.close()
+                } catch (_: Exception) {
                 }
             }
-            pcmRaf.close()
 
             if (!muxerStarted) {
                 return@withContext null
@@ -165,6 +182,7 @@ object Mp4DubbingMuxer {
             val videoBuf = ByteBuffer.allocateDirect(maxSampleSize)
             val videoInfo = MediaCodec.BufferInfo()
             var firstVideoPtsUs = -1L
+            var writtenVideoSamples = 0
 
             while (true) {
                 videoBuf.clear()
@@ -184,10 +202,15 @@ object Mp4DubbingMuxer {
                         0
                     }
                     muxer.writeSampleData(muxVideoTrack, videoBuf, videoInfo)
+                    writtenVideoSamples++
                 }
                 extractor.advance()
             }
 
+            if (writtenVideoSamples == 0) {
+                outputMp4File.delete()
+                return@withContext null
+            }
             muxer.stop()
             outputMp4File
         } catch (e: Exception) {

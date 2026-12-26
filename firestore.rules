@@ -1,0 +1,185 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidUserProfile(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+        data.preferredAccentId is string && data.preferredAccentId.size() >= 1 && data.preferredAccentId.size() <= 40 &&
+        data.preferredLanguageId is string && data.preferredLanguageId.size() >= 1 && data.preferredLanguageId.size() <= 40 &&
+        data.preferredEmotionId is string && data.preferredEmotionId.size() >= 1 && data.preferredEmotionId.size() <= 40 &&
+        data.preferredDubModeId is string && data.preferredDubModeId.size() >= 1 && data.preferredDubModeId.size() <= 40 &&
+        data.preferredDubEngineId is string && data.preferredDubEngineId.size() >= 1 && data.preferredDubEngineId.size() <= 40 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudVoiceProfile(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+        data.elevenLabsVoiceId is string && data.elevenLabsVoiceId.size() >= 1 && data.elevenLabsVoiceId.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.description is string && data.description.size() <= 500 &&
+        data.accentId is string && data.accentId.size() >= 1 && data.accentId.size() <= 40 &&
+        data.sampleCount is int && data.sampleCount >= 0 && data.sampleCount <= 500 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudSpeechRecord(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+        data.voiceName is string && data.voiceName.size() >= 1 && data.voiceName.size() <= 100 &&
+        data.originalText is string && data.originalText.size() <= 4000 &&
+        data.adaptedText is string && data.adaptedText.size() <= 5000 &&
+        data.accentId is string && data.accentId.size() >= 1 && data.accentId.size() <= 40 &&
+        data.emotionId is string && data.emotionId.size() >= 1 && data.emotionId.size() <= 40 &&
+        data.pitch is number && data.pitch >= 0.5 && data.pitch <= 2.0 &&
+        data.speed is number && data.speed >= 0.5 && data.speed <= 2.0 &&
+        data.stability is number && data.stability >= 0.0 && data.stability <= 1.0 &&
+        data.similarityBoost is number && data.similarityBoost >= 0.0 && data.similarityBoost <= 1.0 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudChatMessage(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+        data.role is string && (data.role == 'user' || data.role == 'model') &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 8000 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidCloudPodcastScript(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.episodeMode is string && data.episodeMode.size() >= 1 && data.episodeMode.size() <= 60 &&
+        data.accentId is string && data.accentId.size() >= 1 && data.accentId.size() <= 40 &&
+        data.turnsCount is int && data.turnsCount >= 1 && data.turnsCount <= 50 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // Per-user profile & studio preferences (no secrets, no email PII)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        incoming().keys().hasAll(['userId', 'displayName', 'preferredAccentId', 'preferredLanguageId', 'preferredEmotionId', 'preferredDubModeId', 'preferredDubEngineId', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'displayName', 'photoUrl', 'preferredAccentId', 'preferredLanguageId', 'preferredEmotionId', 'preferredDubModeId', 'preferredDubEngineId', 'createdAt', 'updatedAt']) &&
+        isValidUserProfile(incoming());
+
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'preferredAccentId', 'preferredLanguageId', 'preferredEmotionId', 'preferredDubModeId', 'preferredDubEngineId', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /voiceProfiles/{profileId} {
+        allow get: if isOwner(userId) && isValidId(profileId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(profileId) &&
+          incoming().keys().hasAll(['userId', 'elevenLabsVoiceId', 'name', 'description', 'accentId', 'sampleCount', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'elevenLabsVoiceId', 'name', 'description', 'accentId', 'sampleCount', 'createdAt', 'updatedAt']) &&
+          isValidCloudVoiceProfile(incoming());
+
+        allow update: if isOwner(userId) &&
+          isValidId(profileId) &&
+          isValidCloudVoiceProfile(incoming()) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['elevenLabsVoiceId', 'name', 'description', 'accentId', 'sampleCount', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(profileId);
+      }
+
+      match /speechRecords/{speechId} {
+        allow get: if isOwner(userId) && isValidId(speechId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(speechId) &&
+          incoming().keys().hasAll(['userId', 'voiceName', 'originalText', 'adaptedText', 'accentId', 'emotionId', 'pitch', 'speed', 'stability', 'similarityBoost', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'voiceName', 'originalText', 'adaptedText', 'accentId', 'emotionId', 'pitch', 'speed', 'stability', 'similarityBoost', 'createdAt', 'updatedAt']) &&
+          isValidCloudSpeechRecord(incoming());
+
+        allow update: if isOwner(userId) &&
+          isValidId(speechId) &&
+          isValidCloudSpeechRecord(incoming()) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['voiceName', 'originalText', 'adaptedText', 'accentId', 'emotionId', 'pitch', 'speed', 'stability', 'similarityBoost', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(speechId);
+      }
+
+      match /chatMessages/{messageId} {
+        allow get: if isOwner(userId) && isValidId(messageId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(messageId) &&
+          incoming().keys().hasAll(['userId', 'role', 'text', 'createdAt']) &&
+          incoming().keys().hasOnly(['userId', 'role', 'text', 'createdAt']) &&
+          isValidCloudChatMessage(incoming());
+
+        allow update: if false;
+
+        allow delete: if isOwner(userId) && isValidId(messageId);
+      }
+
+      match /podcastScripts/{scriptId} {
+        allow get: if isOwner(userId) && isValidId(scriptId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(scriptId) &&
+          incoming().keys().hasAll(['userId', 'title', 'episodeMode', 'accentId', 'turnsCount', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'title', 'episodeMode', 'accentId', 'turnsCount', 'createdAt', 'updatedAt']) &&
+          isValidCloudPodcastScript(incoming());
+
+        allow update: if isOwner(userId) &&
+          isValidId(scriptId) &&
+          isValidCloudPodcastScript(incoming()) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'episodeMode', 'accentId', 'turnsCount', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(scriptId);
+      }
+    }
+  }
+}

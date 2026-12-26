@@ -155,7 +155,12 @@ object ApiConnectionTester {
         val startMs = System.currentTimeMillis()
         return try {
             val client = ProxyConfigStore.buildOkHttpClient(context, readTimeoutSec = 15L)
-            val url = "https://generativelanguage.googleapis.com/v1beta/models".toHttpUrlOrNull()!!
+            val url = ("https://generativelanguage.googleapis.com/v1beta/models".toHttpUrlOrNull()
+                ?: return ApiTestResult(
+                    provider = ApiProviderTarget.GEMINI,
+                    success = false,
+                    message = "آدرس API نامعتبر است."
+                ))
                 .newBuilder()
                 .addQueryParameter("key", apiKey)
                 .build()

@@ -406,7 +406,7 @@ fun DubbingScreen(
                             }
                         }
 
-                        if (dubOutputMode != DubbingOutputMode.SUBTITLE_ONLY || dubOutputMode != DubbingOutputMode.DUB_ONLY) {
+                        if (dubOutputMode != DubbingOutputMode.DUB_ONLY) {
                             Spacer(modifier = Modifier.height(10.dp))
                         }
                         if (dubOutputMode != DubbingOutputMode.DUB_ONLY) {
@@ -1115,42 +1115,89 @@ fun DubbingScreen(
                         Column(modifier = Modifier.padding(14.dp)) {
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 item {
-                                    AssistChip(
-                                        onClick = {},
-                                        label = { Text(seg.speakerSlotLabel.ifBlank { seg.speakerCharacter.titleFa }) }
-                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer
+                                    ) {
+                                        Text(
+                                            text = seg.speakerSlotLabel.ifBlank { seg.speakerCharacter.titleFa },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        )
+                                    }
                                 }
                                 item {
-                                    AssistChip(
-                                        onClick = {},
-                                        label = { Text("مبدأ: ${seg.detectedLanguage}") }
-                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant
+                                    ) {
+                                        Text(
+                                            text = "مبدأ: ${seg.detectedLanguage}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        )
+                                    }
                                 }
                                 item {
-                                    AssistChip(
-                                        onClick = {},
-                                        leadingIcon = {
-                                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
-                                        },
-                                        label = { Text(seg.detectedEmotion.titleFa) }
-                                    )
-                                }
-                                item {
-                                    AssistChip(
-                                        onClick = {},
-                                        label = {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.AutoAwesome,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
                                             Text(
-                                                if (seg.failoverOccurred) "جایگزین: ${seg.engineUsedName}" else seg.engineUsedName
+                                                text = seg.detectedEmotion.titleFa,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
                                             )
                                         }
-                                    )
+                                    }
+                                }
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (seg.failoverOccurred) {
+                                            MaterialTheme.colorScheme.tertiaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant
+                                        }
+                                    ) {
+                                        Text(
+                                            text = if (seg.failoverOccurred) "جایگزین: ${seg.engineUsedName}" else seg.engineUsedName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (seg.failoverOccurred) {
+                                                MaterialTheme.colorScheme.onTertiaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        )
+                                    }
                                 }
                                 if (seg.endMs > seg.startMs) {
                                     item {
-                                        AssistChip(
-                                            onClick = {},
-                                            label = { Text(formatTimestampRange(seg.startMs, seg.endMs)) }
-                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant
+                                        ) {
+                                            Text(
+                                                text = formatTimestampRange(seg.startMs, seg.endMs),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }

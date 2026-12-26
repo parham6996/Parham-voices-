@@ -118,6 +118,8 @@ class PersianDubbingService : Service() {
     private var floatingParams: WindowManager.LayoutParams? = null
     private var floatingSubtitleView: View? = null
     private var floatingSubtitleText: TextView? = null
+    private var snapAnimator: ValueAnimator? = null
+    private var projectionCallback: MediaProjection.Callback? = null
 
     private val audioManager by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
 
@@ -135,8 +137,10 @@ class PersianDubbingService : Service() {
                 val res = tts?.setLanguage(faLocale)
                 ttsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
                 if (!ttsReady) {
-                    tts?.setLanguage(Locale("fa"))
-                    ttsReady = true
+                    val fallbackRes = tts?.setLanguage(Locale("fa"))
+                    ttsReady = fallbackRes != TextToSpeech.LANG_MISSING_DATA &&
+                        fallbackRes != TextToSpeech.LANG_NOT_SUPPORTED &&
+                        fallbackRes != null
                 }
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
@@ -248,12 +252,35 @@ class PersianDubbingService : Service() {
             DubbingStateBus.setStatus("امکان دسترسی به خروجی صدای پخش‌کننده صادر نشد.")
             return
         }
-        mediaProjection = projection
-
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            projection.stop()
             DubbingStateBus.setStatus("ضبط داخلی صدای پخش‌کننده نیازمند اندروید ۱۰ به بالا است.")
             return
         }
+
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                serviceScope.launch(Dispatchers.Main) {
+                    if (mediaProjection === projection) {
+                        captureJob?.cancel()
+                        stopAudioRecordOnly()
+                        mediaProjection = null
+                        projectionCallback = null
+                        DubbingStateBus.setDubbingActive(false)
+                        DubbingStateBus.setProcessingSegment(false)
+                        duckOriginalMediaVolume(false)
+                        DubbingStateBus.setStatus("اتصال ضبط صدای پخش‌کننده قطع شد. برای ادامه دوباره متصل شوید.")
+                        updateFloatingOverlayAppearance()
+                    }
+                }
+            }
+        }
+        projectionCallback = callback
+        try {
+            projection.registerCallback(callback, android.os.Handler(android.os.Looper.getMainLooper()))
+        } catch (_: Exception) {
+        }
+        mediaProjection = projection
 
         DubbingStateBus.setDubbingActive(true)
         DubbingStateBus.setStatus("متصل به صدای پخش‌کننده • تشخیص خودکار کاراکتر و عبور از افکت/انفجار...")
@@ -518,13 +545,14 @@ class PersianDubbingService : Service() {
                     voiceSettings = voiceSettings
                 )
             )
-            if (!response.isSuccessful || response.body() == null) {
+            val respBody = response.body()
+            if (!response.isSuccessful || respBody == null) {
                 speakWithAndroidPersianTts(result)
                 return
             }
 
             val tmpMp3 = File(cacheDir, "dub_${System.currentTimeMillis()}.mp3")
-            response.body()!!.byteStream().use { input ->
+            respBody.byteStream().use { input ->
                 FileOutputStream(tmpMp3).use { output -> input.copyTo(output) }
             }
             playDubbedAudioFileWithDucking(tmpMp3, result, applyArchetypeShift)
@@ -551,29 +579,66 @@ class PersianDubbingService : Service() {
         )
 
         withContext(Dispatchers.Main) {
+            try {
+                dubMediaPlayer?.release()
+            } catch (_: Exception) {
+            }
+            dubMediaPlayer = null
             duckOriginalMediaVolume(true)
-            dubMediaPlayer?.release()
             val vol = DubbingStateBus.dubVolume.value
-            dubMediaPlayer = MediaPlayer().apply {
-                setDataSource(audioFile.absolutePath)
-                setVolume(vol, vol)
-                prepare()
-                try {
-                    playbackParams = android.media.PlaybackParams()
-                        .setPitch(targetPitch.coerceIn(0.70f, 1.38f))
-                        .setSpeed(targetSpeed.coerceIn(0.75f, 1.35f))
-                } catch (_: Exception) {
+            val mp = MediaPlayer()
+            dubMediaPlayer = mp
+            try {
+                mp.setDataSource(audioFile.absolutePath)
+                mp.setVolume(vol, vol)
+                mp.setOnPreparedListener { player ->
+                    try {
+                        player.playbackParams = android.media.PlaybackParams()
+                            .setPitch(targetPitch.coerceIn(0.70f, 1.38f))
+                            .setSpeed(targetSpeed.coerceIn(0.75f, 1.35f))
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        player.start()
+                    } catch (_: Exception) {
+                        duckOriginalMediaVolume(false)
+                        audioFile.delete()
+                        try {
+                            player.release()
+                        } catch (_: Exception) {
+                        }
+                        if (dubMediaPlayer === player) dubMediaPlayer = null
+                    }
                 }
-                setOnCompletionListener {
+                mp.setOnCompletionListener { player ->
                     duckOriginalMediaVolume(false)
                     audioFile.delete()
+                    try {
+                        player.release()
+                    } catch (_: Exception) {
+                    }
+                    if (dubMediaPlayer === player) dubMediaPlayer = null
                 }
-                setOnErrorListener { _, _, _ ->
+                mp.setOnErrorListener { player, _, _ ->
                     duckOriginalMediaVolume(false)
                     audioFile.delete()
+                    try {
+                        player.release()
+                    } catch (_: Exception) {
+                    }
+                    if (dubMediaPlayer === player) dubMediaPlayer = null
                     true
                 }
-                start()
+                mp.prepareAsync()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to play dubbed audio file", e)
+                duckOriginalMediaVolume(false)
+                audioFile.delete()
+                try {
+                    mp.release()
+                } catch (_: Exception) {
+                }
+                if (dubMediaPlayer === mp) dubMediaPlayer = null
             }
         }
     }
@@ -693,6 +758,8 @@ class PersianDubbingService : Service() {
         container.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
+                    snapAnimator = null
                     initialX = params.x
                     initialY = params.y
                     initialTouchX = event.rawX
@@ -707,13 +774,25 @@ class PersianDubbingService : Service() {
                     if (abs(dx) > 9 || abs(dy) > 9) moved = true
                     params.x = (initialX + dx).coerceIn(0, (screenWidthPx - buttonSizePx).coerceAtLeast(0))
                     params.y = (initialY + dy).coerceIn(40, (resources.displayMetrics.heightPixels - buttonSizePx - 40).coerceAtLeast(40))
-                    wm.updateViewLayout(container, params)
+                    try {
+                        if (floatingView != null) {
+                            wm.updateViewLayout(container, params)
+                        }
+                    } catch (_: Exception) {
+                    }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (event.action == MotionEvent.ACTION_UP && !moved) {
                         val nextActive = !DubbingStateBus.isDubbingActive.value
                         DubbingStateBus.setDubbingActive(nextActive)
+                        if (nextActive && mediaProjection == null) {
+                            DubbingStateBus.setStatus("برای دوبله صدای پخش‌کننده، لطفاً در اپلیکیشن دسترسی ضبط صدای رسانه را فعال کنید.")
+                        } else if (nextActive) {
+                            DubbingStateBus.setStatus("در حال گوش دادن به گفتار واقعی و فیلتر کردن انفجار/افکت...")
+                        } else {
+                            DubbingStateBus.setStatus("دوبله متوقف شد (دکمه کوچک شناور در حالت محو).")
+                        }
                         updateFloatingOverlayAppearance()
                     }
                     // Smooth auto-snap to nearest left or right screen edge
@@ -722,7 +801,8 @@ class PersianDubbingService : Service() {
                     } else {
                         (screenWidthPx - buttonSizePx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
                     }
-                    ValueAnimator.ofInt(params.x, targetX).apply {
+                    snapAnimator?.cancel()
+                    snapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
                         duration = 210L
                         interpolator = DecelerateInterpolator()
                         addUpdateListener { anim ->
@@ -878,13 +958,30 @@ class PersianDubbingService : Service() {
     }
 
     private fun stopAllAndSelf() {
+        snapAnimator?.cancel()
+        snapAnimator = null
         captureJob?.cancel()
         stopAudioRecordOnly()
-        mediaProjection?.stop()
+        projectionCallback?.let { cb ->
+            try {
+                mediaProjection?.unregisterCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        projectionCallback = null
+        try {
+            mediaProjection?.stop()
+        } catch (_: Exception) {
+        }
         mediaProjection = null
-        dubMediaPlayer?.release()
+        try {
+            dubMediaPlayer?.release()
+        } catch (_: Exception) {
+        }
         dubMediaPlayer = null
+        duckOriginalMediaVolume(false)
         removeFloatingOverlay()
+        DubbingStateBus.setProcessingSegment(false)
         DubbingStateBus.setDubbingActive(false)
         DubbingStateBus.setServiceRunning(false)
         stopForeground(STOP_FOREGROUND_REMOVE)

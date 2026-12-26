@@ -10,6 +10,8 @@ import android.speech.tts.TextToSpeech
 import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiVoiceStudioAi
 import com.example.ai.PodcastDialogueTurn
@@ -30,6 +32,7 @@ import com.example.data.remote.ApiConnectionTester
 import com.example.data.remote.ApiProviderTarget
 import com.example.data.remote.ApiTestResult
 import com.example.data.remote.AutoProxyDiscoveryReport
+import com.example.data.remote.CloudSyncRepository
 import com.example.data.remote.ProxyBenchmarkCandidate
 import com.example.data.remote.ProxyConfigStore
 import com.example.data.remote.ProxySettings
@@ -53,11 +56,13 @@ import com.example.dubbing.PersianExpressiveDubbingStylizer
 import com.example.podcast.PodcastDirectorEngine
 import com.example.podcast.PodcastEpisodeMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -134,7 +139,27 @@ data class CloningWorkspaceState(
     val analyzingSampleId: Long? = null
 )
 
-class VoiceStudioViewModel(application: Application) : AndroidViewModel(application) {
+class VoiceStudioViewModel(
+    application: Application,
+    private val cloudRepository: CloudSyncRepository?
+) : AndroidViewModel(application) {
+
+    constructor(application: Application) : this(application, null)
+
+    companion object {
+        fun factory(
+            application: Application,
+            cloudRepository: CloudSyncRepository
+        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                if (modelClass.isAssignableFrom(VoiceStudioViewModel::class.java)) {
+                    return VoiceStudioViewModel(application, cloudRepository) as T
+                }
+                throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+            }
+        }
+    }
 
     private val database = AppDatabase.getInstance(application)
     private val geminiAi = GeminiVoiceStudioAi()
@@ -302,6 +327,12 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
 
     private var localDubTts: TextToSpeech? = null
     private var localDubTtsReady = false
+    private var activeDubJob: Job? = null
+    private var cloudProfileObserverJob: Job? = null
+    private var cloudProfileHydratedOnce = false
+
+    private val _cloudSyncStatus = MutableStateFlow<String?>(null)
+    val cloudSyncStatus: StateFlow<String?> = _cloudSyncStatus.asStateFlow()
 
     val isElevenLabsConfigured: Boolean
         get() = repository.isElevenLabsKeyConfigured()
@@ -313,8 +344,10 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
                 val res = localDubTts?.setLanguage(Locale("fa", "IR"))
                 localDubTtsReady = res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED
                 if (!localDubTtsReady) {
-                    localDubTts?.setLanguage(Locale("fa"))
-                    localDubTtsReady = true
+                    val fallbackRes = localDubTts?.setLanguage(Locale("fa"))
+                    localDubTtsReady = fallbackRes != null &&
+                        fallbackRes != TextToSpeech.LANG_MISSING_DATA &&
+                        fallbackRes != TextToSpeech.LANG_NOT_SUPPORTED
                 }
             }
         }
@@ -382,12 +415,85 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
         _studioControls.update { it.copy(autoAdaptAccentWithAi = enabled) }
     }
 
+    fun ensureCloudProfile(displayName: String, photoUrl: String?) {
+        val repo = cloudRepository ?: return
+        viewModelScope.launch {
+            val controls = _studioControls.value
+            val result = repo.ensureUserProfile(
+                displayName = displayName,
+                photoUrl = photoUrl,
+                preferredAccentId = controls.selectedAccent.id,
+                preferredLanguageId = controls.selectedLanguage.code,
+                preferredEmotionId = controls.selectedEmotion.id,
+                preferredDubModeId = dubOutputMode.value.id,
+                preferredDubEngineId = dubEngineMethod.value.id
+            )
+            result.onSuccess {
+                _cloudSyncStatus.value = "همگام‌سازی ابری فعال است"
+            }.onFailure { err ->
+                Log.w(TAG, "Cloud profile sync unavailable: ${err.message}")
+                _cloudSyncStatus.value = "حالت آفلاین (تنظیمات محلی فعال)"
+            }
+
+            if (cloudProfileObserverJob == null) {
+                cloudProfileObserverJob = viewModelScope.launch {
+                    repo.observeUserProfile()
+                        .catch { e ->
+                            Log.w(TAG, "Cloud profile observer paused: ${e.message}")
+                        }
+                        .collect { cloudProfile ->
+                            if (cloudProfile != null && !cloudProfileHydratedOnce) {
+                                cloudProfileHydratedOnce = true
+                                val accent = PersianAccent.fromId(cloudProfile.preferredAccentId)
+                                val language = SpeechLanguage.fromCode(cloudProfile.preferredLanguageId)
+                                val emotion = VoiceEmotion.fromId(cloudProfile.preferredEmotionId)
+                                _studioControls.update {
+                                    it.copy(
+                                        selectedAccent = accent,
+                                        selectedLanguage = language,
+                                        selectedEmotion = emotion,
+                                        stability = emotion.stability,
+                                        similarityBoost = emotion.similarityBoost
+                                    )
+                                }
+                                DubbingStateBus.setDubOutputMode(DubbingOutputMode.fromId(cloudProfile.preferredDubModeId))
+                                DubbingStateBus.setDubEngineMethod(DubbingEngineMethod.fromId(cloudProfile.preferredDubEngineId))
+                            }
+                        }
+                }
+            }
+        }
+    }
+
+    private fun syncPreferencesToCloud(
+        preferredAccentId: String? = null,
+        preferredLanguageId: String? = null,
+        preferredEmotionId: String? = null,
+        preferredDubModeId: String? = null,
+        preferredDubEngineId: String? = null
+    ) {
+        val repo = cloudRepository ?: return
+        viewModelScope.launch {
+            repo.updatePreferences(
+                preferredAccentId = preferredAccentId,
+                preferredLanguageId = preferredLanguageId,
+                preferredEmotionId = preferredEmotionId,
+                preferredDubModeId = preferredDubModeId,
+                preferredDubEngineId = preferredDubEngineId
+            ).onFailure { err ->
+                Log.w(TAG, "Cloud preference update skipped: ${err.message}")
+            }
+        }
+    }
+
     fun selectStudioLanguage(language: SpeechLanguage) {
         _studioControls.update { it.copy(selectedLanguage = language) }
+        syncPreferencesToCloud(preferredLanguageId = language.code)
     }
 
     fun selectStudioAccent(accent: PersianAccent) {
         _studioControls.update { it.copy(selectedAccent = accent) }
+        syncPreferencesToCloud(preferredAccentId = accent.id)
     }
 
     fun selectEmotion(emotion: VoiceEmotion) {
@@ -398,6 +504,7 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
                 similarityBoost = emotion.similarityBoost
             )
         }
+        syncPreferencesToCloud(preferredEmotionId = emotion.id)
     }
 
     fun updatePitch(pitch: Float) {
@@ -503,6 +610,21 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
                 )
                 _latestGeneratedSpeech.value = generated
                 _operationState.value = AsyncOperationState.Success("صوت فارسی با موفقیت تولید شد!")
+                cloudRepository?.let { repo ->
+                    viewModelScope.launch {
+                        repo.saveSpeechRecord(
+                            voiceName = selectedProfile.name,
+                            originalText = controls.inputText,
+                            adaptedText = finalScript,
+                            accentId = controls.selectedAccent.id,
+                            emotionId = controls.selectedEmotion.id,
+                            pitch = controls.pitch,
+                            speed = controls.speed,
+                            stability = controls.stability,
+                            similarityBoost = controls.similarityBoost
+                        )
+                    }
+                }
                 playGeneratedSpeech(generated)
             } catch (e: CancellationException) {
                 throw e
@@ -687,6 +809,17 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
                         it.copy(newVoiceName = "", selectedSampleIds = emptySet())
                     }
                     _operationState.value = AsyncOperationState.Success("صدای «${created.name}» با لهجه ${state.cloningAccent.titleFa} با موفقیت کلون شد!")
+                    cloudRepository?.let { repo ->
+                        viewModelScope.launch {
+                            repo.upsertVoiceProfile(
+                                elevenLabsVoiceId = created.elevenLabsVoiceId,
+                                name = created.name,
+                                description = created.description,
+                                accentId = created.accentId,
+                                sampleCount = created.sampleCount
+                            )
+                        }
+                    }
                     _currentTab.value = StudioTab.STUDIO
                 } catch (e: CancellationException) {
                     throw e
@@ -717,6 +850,17 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
                         )
                     }
                     _cloningState.update { it.copy(selectedSampleIds = emptySet()) }
+                    cloudRepository?.let { repo ->
+                        viewModelScope.launch {
+                            repo.upsertVoiceProfile(
+                                elevenLabsVoiceId = updated.elevenLabsVoiceId,
+                                name = updated.name,
+                                description = updated.description,
+                                accentId = updated.accentId,
+                                sampleCount = updated.sampleCount
+                            )
+                        }
+                    }
                     _operationState.value = AsyncOperationState.Success("صدای «${updated.name}» با ${sampleIds.size} دیتاست جدید بازآموزی شد و دقت آن بهبود یافت!")
                 } catch (e: CancellationException) {
                     throw e
@@ -733,6 +877,17 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
             _operationState.value = AsyncOperationState.Loading("در حال همگام‌سازی صداها از سرور...")
             try {
                 val count = repository.syncVoicesFromCloud()
+                cloudRepository?.let { repo ->
+                    voiceProfiles.value.forEach { profile ->
+                        repo.upsertVoiceProfile(
+                            elevenLabsVoiceId = profile.elevenLabsVoiceId,
+                            name = profile.name,
+                            description = profile.description,
+                            accentId = profile.accentId,
+                            sampleCount = profile.sampleCount
+                        )
+                    }
+                }
                 _operationState.value = AsyncOperationState.Success(
                     if (count > 0) "$count صدای جدید همگام‌سازی شد." else "همه صداهای حساب شما به‌روز هستند."
                 )
@@ -751,6 +906,7 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
                 _cloningState.update { it.copy(retrainTargetVoiceId = null) }
             }
             repository.deleteVoiceProfile(profile)
+            cloudRepository?.deleteVoiceProfile(profile.elevenLabsVoiceId)
             _operationState.value = AsyncOperationState.Success("پروفایل «${profile.name}» حذف شد.")
         }
     }
@@ -1092,6 +1248,7 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun generateAiSingingLyrics() {
+        if (_operationState.value is AsyncOperationState.Loading) return
         val state = _singingMixState.value
         val topic = state.lyricsTopic.ifBlank { "عشق و باران" }
         val controls = _studioControls.value
@@ -1116,6 +1273,7 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun synthesizeSingingAndMaster() {
+        if (_operationState.value is AsyncOperationState.Loading) return
         val mixState = _singingMixState.value
         val controls = _studioControls.value
         val profiles = voiceProfiles.value
@@ -1195,6 +1353,7 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun remasterExistingVocalTake() {
+        if (_operationState.value is AsyncOperationState.Loading) return
         val mixState = _singingMixState.value
         val rawPath = mixState.rawVocalFilePath
         if (rawPath.isNullOrBlank() || !File(rawPath).exists()) {
@@ -1247,6 +1406,21 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
             masteredFile = masteredFile
         )
         _singingMixState.update { it.copy(latestMasteredSpeech = savedRecord) }
+        cloudRepository?.let { repo ->
+            viewModelScope.launch {
+                repo.saveSpeechRecord(
+                    voiceName = voiceName,
+                    originalText = lyrics,
+                    adaptedText = lyrics,
+                    accentId = _studioControls.value.selectedAccent.id,
+                    emotionId = VoiceEmotion.HAPPY.id,
+                    pitch = _studioControls.value.pitch,
+                    speed = _studioControls.value.speed,
+                    stability = 0.42f,
+                    similarityBoost = 0.80f
+                )
+            }
+        }
         _operationState.value = AsyncOperationState.Success("میکس و مستر با موفقیت انجام شد و فایل خروجی آماده پخش و ذخیره است!")
         playGeneratedSpeech(savedRecord)
     }
@@ -1272,6 +1446,9 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
             try {
                 val priorHistory = repository.getChatHistorySync()
                 repository.saveChatMessage("user", messageText)
+                cloudRepository?.let { repo ->
+                    viewModelScope.launch { repo.saveChatMessage("user", messageText) }
+                }
 
                 val contextSummary = buildStudioContextSummary()
                 var finalAnswer = ""
@@ -1286,6 +1463,9 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
 
                 if (finalAnswer.isNotBlank()) {
                     repository.saveChatMessage("model", finalAnswer)
+                    cloudRepository?.let { repo ->
+                        viewModelScope.launch { repo.saveChatMessage("model", finalAnswer) }
+                    }
                 }
                 _streamingBotResponse.value = null
             } catch (e: CancellationException) {
@@ -1328,12 +1508,16 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
         } catch (_: Exception) {
         }
         if (DubbingStateBus.isServiceRunning.value) {
-            app.startService(
-                Intent(app, PersianDubbingService::class.java).apply {
-                    action = PersianDubbingService.ACTION_UPDATE_ORIGINAL_VOLUME
-                    putExtra(PersianDubbingService.EXTRA_VOLUME, clamped)
-                }
-            )
+            try {
+                app.startService(
+                    Intent(app, PersianDubbingService::class.java).apply {
+                        action = PersianDubbingService.ACTION_UPDATE_ORIGINAL_VOLUME
+                        putExtra(PersianDubbingService.EXTRA_VOLUME, clamped)
+                    }
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to dispatch original volume to dubbing service", e)
+            }
         }
     }
 
@@ -1343,12 +1527,16 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
         playerManager.setVolume(clamped)
         if (DubbingStateBus.isServiceRunning.value) {
             val app = getApplication<Application>()
-            app.startService(
-                Intent(app, PersianDubbingService::class.java).apply {
-                    action = PersianDubbingService.ACTION_UPDATE_DUB_VOLUME
-                    putExtra(PersianDubbingService.EXTRA_VOLUME, clamped)
-                }
-            )
+            try {
+                app.startService(
+                    Intent(app, PersianDubbingService::class.java).apply {
+                        action = PersianDubbingService.ACTION_UPDATE_DUB_VOLUME
+                        putExtra(PersianDubbingService.EXTRA_VOLUME, clamped)
+                    }
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to dispatch dub volume to dubbing service", e)
+            }
         }
     }
 
@@ -1358,18 +1546,24 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
 
     fun selectDubOutputMode(mode: DubbingOutputMode) {
         DubbingStateBus.setDubOutputMode(mode)
+        syncPreferencesToCloud(preferredDubModeId = mode.id)
         if (DubbingStateBus.isServiceRunning.value) {
             val app = getApplication<Application>()
-            app.startService(
-                Intent(app, PersianDubbingService::class.java).apply {
-                    action = PersianDubbingService.ACTION_SYNC_OUTPUT_MODE
-                }
-            )
+            try {
+                app.startService(
+                    Intent(app, PersianDubbingService::class.java).apply {
+                        action = PersianDubbingService.ACTION_SYNC_OUTPUT_MODE
+                    }
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to sync output mode with dubbing service", e)
+            }
         }
     }
 
     fun selectDubEngineMethod(method: DubbingEngineMethod) {
         DubbingStateBus.setDubEngineMethod(method)
+        syncPreferencesToCloud(preferredDubEngineId = method.id)
     }
 
     fun selectDubAccent(accent: PersianAccent) {
@@ -1428,7 +1622,11 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun dubMediaFileUri(uri: Uri) {
-        viewModelScope.launch {
+        if (activeDubJob?.isActive == true) {
+            reportError("پردازش دوبله دیگری در حال اجرا است. لطفاً تا پایان آن صبر کنید.")
+            return
+        }
+        activeDubJob = viewModelScope.launch {
             val mode = DubbingStateBus.dubOutputMode.value
             _operationState.value = AsyncOperationState.Loading("در حال پردازش هوشمند فایل (${mode.titleFa})...")
             DubbingStateBus.setLongFileProgressText("در حال آماده‌سازی جریان صوتی فایل...")
@@ -1538,6 +1736,10 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun exportLocalFileToUri(sourcePath: String, destUri: Uri, successMessage: String) {
+        if (!File(sourcePath).exists()) {
+            reportError("فایل مبدأ برای ذخیره‌سازی یافت نشد.")
+            return
+        }
         viewModelScope.launch {
             _operationState.value = AsyncOperationState.Loading("در حال ذخیره فایل در حافظه...")
             try {
@@ -1555,12 +1757,18 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
             reportError("فایل مورد نظر یافت نشد.")
             return null
         }
-        val app = getApplication<Application>()
-        val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
-        return Intent(Intent.ACTION_SEND).apply {
-            type = mimeType
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        return try {
+            val app = getApplication<Application>()
+            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+            Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "createShareFileIntent failed", e)
+            reportError("امکان اشتراک‌گذاری این فایل وجود ندارد: ${e.localizedMessage ?: "خطای دسترسی"}")
+            null
         }
     }
 
@@ -1677,6 +1885,7 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun generatePodcastScript() {
+        if (_operationState.value is AsyncOperationState.Loading) return
         val st = _podcastState.value
         if (st.topicOrBookText.isBlank()) {
             reportError("لطفاً موضوع پادکست یا متن کتاب را وارد کنید.")
@@ -1692,6 +1901,16 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
                     turnCount = 6
                 )
                 _podcastState.update { it.copy(turns = turns) }
+                cloudRepository?.let { repo ->
+                    viewModelScope.launch {
+                        repo.savePodcastScriptSummary(
+                            title = st.topicOrBookText.take(120),
+                            episodeMode = st.episodeMode.name,
+                            accentId = st.accent.id,
+                            turnsCount = turns.size
+                        )
+                    }
+                }
                 _operationState.value = AsyncOperationState.Success(
                     "سناریو با ${turns.size} شخصیت آماده شد! می‌توانید متن یا جنسیت کاراکترها را تغییر دهید و اپیزود را بسازید."
                 )
@@ -1705,6 +1924,7 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun renderPodcastEpisodeAudio() {
+        if (_operationState.value is AsyncOperationState.Loading) return
         val st = _podcastState.value
         if (st.turns.isEmpty()) {
             reportError("ابتدا سناریو را تولید کنید.")
@@ -1860,6 +2080,8 @@ class VoiceStudioViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onCleared() {
         super.onCleared()
+        cloudProfileObserverJob?.cancel()
+        cloudProfileObserverJob = null
         recorderManager.release()
         playerManager.stop()
         launchpadEngine.releaseAllTracks()

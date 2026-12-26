@@ -265,6 +265,7 @@ class VoiceStudioRepository(
             } catch (_: Exception) {
             }
         }
+        audioSampleDao.clearVoiceProfileReference(profile.id)
         voiceProfileDao.deleteById(profile.id)
     }
 
@@ -414,9 +415,10 @@ class VoiceStudioRepository(
 
     private fun parseElevenLabsError(statusCode: Int, rawBody: String): String {
         return try {
-            val detail = JSONObject(rawBody).optJSONObject("detail")?.optString("message")
-                ?: JSONObject(rawBody).optString("detail")
-                ?: rawBody
+            val root = JSONObject(rawBody)
+            val detail = root.optJSONObject("detail")?.optString("message").orEmpty()
+                .ifBlank { root.optString("detail").orEmpty() }
+                .ifBlank { rawBody.take(180) }
             "خطای سرویس صدا ($statusCode): ${detail.ifBlank { "لطفاً کلید API و اشتراک خود را بررسی کنید." }}"
         } catch (_: Exception) {
             "خطای سرویس صدا (کد $statusCode): ${rawBody.take(180)}"

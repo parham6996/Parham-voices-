@@ -22,6 +22,7 @@ import com.example.domain.PersianAccent
 import com.example.domain.VoiceCharacterArchetype
 import com.example.domain.VoiceEmotion
 import com.example.dubbing.CharacterMemoryBook
+import com.example.dubbing.DubbingFailoverEngine
 import com.example.dubbing.PersianExpressiveDubbingStylizer
 import com.example.dubbing.SpeechVsSfxClassifier
 import org.junit.Assert.assertEquals
@@ -283,6 +284,59 @@ class ParHamVoiceCoreTest {
         assertTrue(match.detectedBpm in 72..140)
         assertNotEquals(BackingBeatStyle.NONE, match.recommendedStyle)
         assertEquals(57, match.detectedRootMidi)
+    }
+
+    @Test
+    fun proxyListParsingHandlesIpv6ColonPasswordsAndRejectsInvalidPorts() {
+        val parsed = ProxyConfigStore.parseProxyList(
+            """
+            http://[2001:db8::1]:8080:userA:p@ss:with:colons
+            socks5://10.0.0.1:1080:admin:sec:ret
+            192.168.1.1:0
+            192.168.1.1:70000
+            """.trimIndent()
+        )
+        assertEquals(2, parsed.size)
+        assertEquals("2001:db8::1", parsed[0].host)
+        assertEquals(8080, parsed[0].port)
+        assertEquals("userA", parsed[0].username)
+        assertEquals("p@ss:with:colons", parsed[0].password)
+        assertEquals(ProxyProtocol.SOCKS, parsed[1].protocol)
+        assertEquals("admin", parsed[1].username)
+        assertEquals("sec:ret", parsed[1].password)
+    }
+
+    @Test
+    fun jsonObjectSlicerStripsMarkdownFencesAndCommentary() {
+        val raw = """
+            Here is the script:
+            ```json
+            {"turns":[{"speaker":"میزبان","text":"سلام"}],"ok":true}
+            ```
+            Enjoy!
+        """.trimIndent()
+        val sliced = DubbingFailoverEngine.sliceJsonObjectString(raw)
+        assertTrue(sliced.startsWith("{"))
+        assertTrue(sliced.endsWith("}"))
+        assertTrue(sliced.contains("\"turns\""))
+        assertFalse(sliced.contains("```"))
+    }
+
+    @Test
+    fun autoTuneHandlesSilenceAndLowMalePitchWithoutNaN() {
+        val sr = 44100
+        val silence = FloatArray(sr / 8)
+        val tunedSilence = AudioMixMasterEngine.applyAutoTunePitchCorrection(silence, sr, AutoTuneScale.MINOR, 57, 0.9f)
+        assertEquals(silence.size, tunedSilence.size)
+        assertTrue(tunedSilence.all { it.isFinite() })
+
+        val lowMale = FloatArray(sr / 4) { i ->
+            (sin(2.0 * PI * 110.0 * i / sr) * 0.45 + 0.15 * sin(2.0 * PI * 220.0 * i / sr)).toFloat()
+        }
+        val tunedMale = AudioMixMasterEngine.applyAutoTunePitchCorrection(lowMale, sr, AutoTuneScale.MAJOR, 60, 0.8f)
+        assertEquals(lowMale.size, tunedMale.size)
+        assertTrue(tunedMale.all { it.isFinite() && it in -1f..1f })
+        assertTrue(tunedMale.any { it != 0f })
     }
 
     private fun shortsToPcm16(samples: ShortArray): ByteArray {

@@ -196,10 +196,13 @@ class LongMediaDubbingProcessor(
 
         extractor.selectTrack(audioTrackIndex)
         if (clipStartMs > 0L) {
-            extractor.seekTo(clipStartMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            extractor.seekTo(clipStartMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
         }
 
-        val mime = audioFormat.getString(MediaFormat.KEY_MIME)!!
+        val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: run {
+            extractor.release()
+            throw IllegalStateException("فرمت صوتی فایل نامعتبر است.")
+        }
         val sourceRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
             audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
         } else {
@@ -413,35 +416,40 @@ class LongMediaDubbingProcessor(
             }
         }
 
+        val clipEndUs = if (clipEndMs < Long.MAX_VALUE / 1000L) clipEndMs * 1000L else Long.MAX_VALUE
         try {
             while (!sawOutputEos && coroutineContext.isActive) {
                 if (!sawInputEos) {
                     val inIdx = codec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)!!
-                        val sampleSize = extractor.readSampleData(inBuf, 0)
-                        val ptsUs = extractor.sampleTime
-                        if (sampleSize < 0 || (ptsUs > clipEndMs * 1000L && clipEndMs < Long.MAX_VALUE)) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            sawInputEos = true
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            val ptsUs = extractor.sampleTime
+                            if (sampleSize < 0 || ptsUs > clipEndUs) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sawInputEos = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs.coerceAtLeast(0L), 0)
+                                extractor.advance()
+                            }
                         } else {
-                            codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
-                            extractor.advance()
+                            codec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                         }
                     }
                 }
 
                 val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000)
                 if (outIdx >= 0) {
-                    val outBuf = codec.getOutputBuffer(outIdx)!!
-                    val chunk = if (bufferInfo.size > 0) {
+                    val outBuf = codec.getOutputBuffer(outIdx)
+                    val chunk = if (outBuf != null && bufferInfo.size > 0) {
                         outBuf.position(bufferInfo.offset)
                         outBuf.limit(bufferInfo.offset + bufferInfo.size)
                         ByteArray(bufferInfo.size).also { outBuf.get(it) }
                     } else {
                         ByteArray(0)
                     }
-                    outBuf.clear()
+                    outBuf?.clear()
                     val frameTimeMs = (bufferInfo.presentationTimeUs / 1000L).coerceAtLeast(currentMediaTimeMs)
                     currentMediaTimeMs = frameTimeMs
                     codec.releaseOutputBuffer(outIdx, false)
@@ -545,26 +553,28 @@ class LongMediaDubbingProcessor(
         var finalSfxStemFile: File? = null
         var finalMp4File: File? = null
 
-        if (generateAudioTrack && dubbedWavFile != null && dubOnlyStemFile != null && sfxStemFile != null && originalBedSamplesWritten > 0L) {
-            onProgress("در حال میکس صدای کاراکترها با حفظ کامل انفجارها و موسیقی متن فیلم...")
-            val bedBuilt = buildMixedTimelineAndStems(
-                originalBedPcmFile = originalBedPcmFile,
-                originalSamplesCount = originalBedSamplesWritten,
-                placements = timelinePlacements,
-                originalDuckedLevel = originalBedVolume.coerceIn(0.05f, 0.75f),
-                mixedOutWav = dubbedWavFile,
-                dubOnlyOutWav = dubOnlyStemFile,
-                sfxOnlyOutWav = sfxStemFile,
-                sampleRate = targetRate
-            )
-            if (bedBuilt) {
-                finalMixedAudioFile = dubbedWavFile
-                finalDubStemFile = dubOnlyStemFile
-                finalSfxStemFile = sfxStemFile
+        try {
+            if (generateAudioTrack && dubbedWavFile != null && dubOnlyStemFile != null && sfxStemFile != null && originalBedSamplesWritten > 0L) {
+                onProgress("در حال میکس صدای کاراکترها با حفظ کامل انفجارها و موسیقی متن فیلم...")
+                val bedBuilt = buildMixedTimelineAndStems(
+                    originalBedPcmFile = originalBedPcmFile,
+                    originalSamplesCount = originalBedSamplesWritten,
+                    placements = timelinePlacements,
+                    originalDuckedLevel = originalBedVolume.coerceIn(0.05f, 0.75f),
+                    mixedOutWav = dubbedWavFile,
+                    dubOnlyOutWav = dubOnlyStemFile,
+                    sfxOnlyOutWav = sfxStemFile,
+                    sampleRate = targetRate
+                )
+                if (bedBuilt) {
+                    finalMixedAudioFile = dubbedWavFile
+                    finalDubStemFile = dubOnlyStemFile
+                    finalSfxStemFile = sfxStemFile
+                }
             }
+        } finally {
+            originalBedPcmFile.delete()
         }
-
-        originalBedPcmFile.delete()
 
         // Clear checkpoint on clean completion
         if (!isClippedRun && srtEntries.isNotEmpty()) {
@@ -625,15 +635,11 @@ class LongMediaDubbingProcessor(
                         sfxOut.write(ByteArray(44))
 
                         RandomAccessFile(originalBedPcmFile, "r").use { bedRaf ->
-                            val placementBuffers = placements.mapNotNull { p ->
-                                if (p.pcmFile.exists()) {
-                                    val b = p.pcmFile.readBytes()
-                                    val sb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                                    val arr = ShortArray(sb.remaining())
-                                    sb.get(arr)
-                                    Triple(p.startSample, p.endSample, arr)
-                                } else null
-                            }
+                            val sortedPlacements = placements
+                                .filter { it.pcmFile.exists() }
+                                .sortedBy { it.startSample }
+                            var nextPlacementIdx = 0
+                            val activeBuffers = ArrayList<Triple<Long, Long, ShortArray>>(4)
 
                             val blockSize = 8192
                             val bedBytes = ByteArray(blockSize * 2)
@@ -648,6 +654,22 @@ class LongMediaDubbingProcessor(
                                 val readN = bedRaf.read(bedBytes, 0, bytesToRead)
                                 if (readN <= 0) break
                                 val actualSamples = readN / 2
+                                val blockEnd = sampleCursor + actualSamples - 1
+
+                                // Load only placements overlapping this block (bounded O(active) RAM)
+                                while (nextPlacementIdx < sortedPlacements.size &&
+                                    sortedPlacements[nextPlacementIdx].startSample <= blockEnd
+                                ) {
+                                    val p = sortedPlacements[nextPlacementIdx++]
+                                    if (p.endSample >= sampleCursor) {
+                                        val b = p.pcmFile.readBytes()
+                                        val sb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                                        val arr = ShortArray(sb.remaining())
+                                        sb.get(arr)
+                                        activeBuffers.add(Triple(p.startSample, p.endSample, arr))
+                                    }
+                                }
+                                activeBuffers.removeAll { it.second < sampleCursor }
 
                                 val bedBb = ByteBuffer.wrap(bedBytes, 0, readN).order(ByteOrder.LITTLE_ENDIAN)
                                 val mixedBb = ByteBuffer.wrap(mixedBytes, 0, readN).order(ByteOrder.LITTLE_ENDIAN)
@@ -660,7 +682,8 @@ class LongMediaDubbingProcessor(
 
                                     var dubSample = 0f
                                     var inDialogueWindow = false
-                                    for ((startS, endS, arr) in placementBuffers) {
+                                    for (j in 0 until activeBuffers.size) {
+                                        val (startS, endS, arr) = activeBuffers[j]
                                         if (globalIdx in startS..endS) {
                                             inDialogueWindow = true
                                         }
@@ -765,9 +788,10 @@ class LongMediaDubbingProcessor(
                         voiceSettings = settings
                     )
                 )
-                if (resp.isSuccessful && resp.body() != null) {
+                val respBody = resp.body()
+                if (resp.isSuccessful && respBody != null) {
                     val tmpMp3 = File(context.cacheDir, "seg_dub_${System.nanoTime()}.mp3")
-                    resp.body()!!.byteStream().use { input ->
+                    respBody.byteStream().use { input ->
                         FileOutputStream(tmpMp3).use { output -> input.copyTo(output) }
                     }
                     val decoded = decodeFileTo16kMonoPcm(tmpMp3, targetSampleRate)
@@ -827,7 +851,11 @@ class LongMediaDubbingProcessor(
             localTts.setPitch(pitch)
             localTts.setSpeechRate(speed)
             val cleanText = result.persianTranslation.replace(Regex("\\[[a-zA-Z_ ]+]"), " ").trim()
-            localTts.synthesizeToFile(cleanText, Bundle(), tmpWav, uttId)
+            val synthStatus = localTts.synthesizeToFile(cleanText, Bundle(), tmpWav, uttId)
+            if (synthStatus != TextToSpeech.SUCCESS) {
+                tmpWav.delete()
+                return ShortArray(0)
+            }
             val ok = withTimeoutOrNull(12_000L) { done.await() } ?: false
             if (ok && tmpWav.exists()) {
                 val decoded = decodeFileTo16kMonoPcm(tmpWav, targetSampleRate)
@@ -857,41 +885,51 @@ class LongMediaDubbingProcessor(
             extractor.selectTrack(track)
             val srcRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
             val channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
-            val codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            val trackMime = fmt.getString(MediaFormat.KEY_MIME) ?: return ShortArray(0)
+            val codec = MediaCodec.createDecoderByType(trackMime)
             codec.configure(fmt, null, null, 0)
             codec.start()
 
-            val collected = ArrayList<Short>(srcRate * 4)
+            val collected = ByteArrayOutputStream(srcRate * 4)
             val info = MediaCodec.BufferInfo()
             var inEos = false
             var outEos = false
+            var stallCount = 0
+            val outLe = ByteArray(2)
             try {
-                while (!outEos) {
+                while (!outEos && stallCount < 250) {
+                    var madeProgress = false
                     if (!inEos) {
                         val idx = codec.dequeueInputBuffer(10_000)
                         if (idx >= 0) {
-                            val buf = codec.getInputBuffer(idx)!!
-                            val sz = extractor.readSampleData(buf, 0)
-                            if (sz < 0) {
-                                codec.queueInputBuffer(idx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inEos = true
+                            madeProgress = true
+                            val buf = codec.getInputBuffer(idx)
+                            if (buf != null) {
+                                val sz = extractor.readSampleData(buf, 0)
+                                if (sz < 0) {
+                                    codec.queueInputBuffer(idx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    inEos = true
+                                } else {
+                                    codec.queueInputBuffer(idx, 0, sz, extractor.sampleTime.coerceAtLeast(0L), 0)
+                                    extractor.advance()
+                                }
                             } else {
-                                codec.queueInputBuffer(idx, 0, sz, extractor.sampleTime, 0)
-                                extractor.advance()
+                                codec.queueInputBuffer(idx, 0, 0, 0L, 0)
                             }
                         }
                     }
                     val outIdx = codec.dequeueOutputBuffer(info, 10_000)
                     if (outIdx >= 0) {
-                        val outBuf = codec.getOutputBuffer(outIdx)!!
-                        val bytes = if (info.size > 0) {
+                        madeProgress = true
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        val bytes = if (outBuf != null && info.size > 0) {
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
                             ByteArray(info.size).also { outBuf.get(it) }
                         } else {
                             ByteArray(0)
                         }
-                        outBuf.clear()
+                        outBuf?.clear()
                         codec.releaseOutputBuffer(outIdx, false)
                         val sb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                         val arr = ShortArray(sb.remaining())
@@ -900,30 +938,49 @@ class LongMediaDubbingProcessor(
                         while (p + channels - 1 < arr.size) {
                             var s = 0
                             for (c in 0 until channels) s += arr[p + c]
-                            collected.add((s / channels).toShort())
+                            val mono = (s / channels).toShort()
+                            outLe[0] = (mono.toInt() and 0xFF).toByte()
+                            outLe[1] = ((mono.toInt() shr 8) and 0xFF).toByte()
+                            collected.write(outLe)
                             p += channels
                         }
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outEos = true
+                    } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        madeProgress = true
                     }
+                    if (madeProgress) stallCount = 0 else stallCount++
                 }
             } finally {
-                codec.stop()
-                codec.release()
+                try {
+                    codec.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    codec.release()
+                } catch (_: Exception) {
+                }
             }
 
-            if (collected.isEmpty()) return ShortArray(0)
-            if (srcRate == targetRate) return collected.toShortArray()
+            val rawBytes = collected.toByteArray()
+            if (rawBytes.size < 2) return ShortArray(0)
+            val sbOut = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            val monoShorts = ShortArray(sbOut.remaining())
+            sbOut.get(monoShorts)
+            if (srcRate == targetRate) return monoShorts
 
             val ratio = srcRate.toDouble() / targetRate.toDouble()
-            val outLen = (collected.size / ratio).toInt().coerceAtLeast(1)
+            val outLen = (monoShorts.size / ratio).toInt().coerceAtLeast(1)
             ShortArray(outLen) { i ->
-                val srcPos = (i * ratio).toInt().coerceIn(0, collected.lastIndex)
-                collected[srcPos]
+                val srcPos = (i * ratio).toInt().coerceIn(0, monoShorts.lastIndex)
+                monoShorts[srcPos]
             }
         } catch (_: Exception) {
             ShortArray(0)
         } finally {
-            extractor.release()
+            try {
+                extractor.release()
+            } catch (_: Exception) {
+            }
         }
     }
 

@@ -74,7 +74,7 @@ class BeatLaunchpadEngine {
         const val STEPS_COUNT = 16
     }
 
-    private val padCache = mutableMapOf<Pair<LaunchpadPadType, Int>, ShortArray>()
+    private val padCache = java.util.concurrent.ConcurrentHashMap<Pair<LaunchpadPadType, Int>, ShortArray>()
     private val activeTracks = mutableListOf<AudioTrack>()
 
     fun defaultSequencerGrid(): Map<LaunchpadPadType, List<Boolean>> {

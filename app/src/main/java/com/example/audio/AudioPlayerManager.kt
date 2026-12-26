@@ -68,20 +68,27 @@ class AudioPlayerManager {
         scope: CoroutineScope,
         onError: (String) -> Unit = {}
     ) {
-        if (_playingItemId.value == itemId && mediaPlayer != null) {
-            val mp = mediaPlayer!!
-            if (mp.isPlaying) {
-                mp.pause()
-                _isPlaying.value = false
-                resetLiveMeter()
-            } else {
-                applyPlaybackParams(pitch, speed)
-                val v = volume.coerceIn(0f, 1f)
-                activeVolume = v
-                mp.setVolume(v, v)
-                mp.start()
-                _isPlaying.value = true
-                startProgressTicker(scope)
+        val existingMp = mediaPlayer
+        if (_playingItemId.value == itemId && existingMp != null) {
+            val mp = existingMp
+            try {
+                if (mp.isPlaying) {
+                    mp.pause()
+                    _isPlaying.value = false
+                    resetLiveMeter()
+                } else {
+                    applyPlaybackParams(pitch, speed)
+                    val v = volume.coerceIn(0f, 1f)
+                    activeVolume = v
+                    mp.setVolume(v, v)
+                    mp.start()
+                    _isPlaying.value = true
+                    startProgressTicker(scope)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaPlayer toggle failed; restarting", e)
+                stop()
+                onError("خطا در ادامه پخش فایل صوتی.")
             }
             return
         }
@@ -103,9 +110,6 @@ class AudioPlayerManager {
                 setDataSource(file.absolutePath)
                 setVolume(v, v)
                 prepare()
-                playbackParams = PlaybackParams()
-                    .setPitch(pitch.coerceIn(0.6f, 1.5f))
-                    .setSpeed(speed.coerceIn(0.6f, 1.6f))
                 setOnCompletionListener {
                     _isPlaying.value = false
                     _progress.value = 0f
@@ -113,8 +117,10 @@ class AudioPlayerManager {
                     resetLiveMeter()
                     progressJob?.cancel()
                 }
-                setOnErrorListener { _, _, _ ->
+                setOnErrorListener { _, what, extra ->
+                    Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
                     stop()
+                    onError("خطا در پخش فایل صوتی (کد $what).")
                     true
                 }
             }
@@ -134,6 +140,9 @@ class AudioPlayerManager {
             }
 
             mp.start()
+            if (pitch != 1.0f || speed != 1.0f) {
+                applyPlaybackParams(pitch, speed)
+            }
             _isPlaying.value = true
             startProgressTicker(scope)
         } catch (e: Exception) {
@@ -174,13 +183,16 @@ class AudioPlayerManager {
 
     fun seekTo(fraction: Float) {
         val mp = mediaPlayer ?: return
-        val dur = mp.duration.takeIf { it > 0 } ?: return
-        val clamped = fraction.coerceIn(0f, 1f)
-        val target = (dur * clamped).toInt()
-        mp.seekTo(target)
-        _currentPositionMs.value = target
-        _progress.value = clamped
-        updateLiveBarsAtFraction(clamped)
+        try {
+            val dur = mp.duration.takeIf { it > 0 } ?: return
+            val clamped = fraction.coerceIn(0f, 1f)
+            val target = (dur * clamped).toInt()
+            mp.seekTo(target)
+            _currentPositionMs.value = target
+            _progress.value = clamped
+            updateLiveBarsAtFraction(clamped)
+        } catch (_: Exception) {
+        }
     }
 
     private fun startProgressTicker(scope: CoroutineScope) {
@@ -188,13 +200,17 @@ class AudioPlayerManager {
         progressJob = scope.launch(Dispatchers.Main) {
             while (isActive && mediaPlayer != null && _isPlaying.value) {
                 val mp = mediaPlayer ?: break
-                val dur = mp.duration.coerceAtLeast(1)
-                val pos = mp.currentPosition.coerceIn(0, dur)
-                val frac = pos.toFloat() / dur.toFloat()
-                _durationMs.value = dur
-                _currentPositionMs.value = pos
-                _progress.value = frac
-                updateLiveBarsAtFraction(frac)
+                try {
+                    val dur = mp.duration.coerceAtLeast(1)
+                    val pos = mp.currentPosition.coerceIn(0, dur)
+                    val frac = pos.toFloat() / dur.toFloat()
+                    _durationMs.value = dur
+                    _currentPositionMs.value = pos
+                    _progress.value = frac
+                    updateLiveBarsAtFraction(frac)
+                } catch (_: Exception) {
+                    break
+                }
                 delay(50L)
             }
         }

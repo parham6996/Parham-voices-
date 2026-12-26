@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Mic
@@ -35,23 +37,30 @@ import androidx.compose.material.icons.filled.SupportAgent
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material.icons.filled.VpnLock
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,12 +72,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.local.GeneratedSpeechEntity
+import com.example.data.remote.CloudSyncRepository
 import com.example.dubbing.PersianDubbingService
 import com.example.firebase.configureAppCheck
 import com.example.ui.screens.ApiKeysSettingsScreen
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.DubbingScreen
 import com.example.ui.screens.MixMasterScreen
 import com.example.ui.screens.PodcastStudioScreen
@@ -78,9 +90,13 @@ import com.example.ui.screens.StudioSpeakScreen
 import com.example.ui.screens.SupportChatScreen
 import com.example.ui.screens.VoiceCloningScreen
 import com.example.ui.screens.VoiceLibraryScreen
+import com.example.ui.screens.signOutFromFirebase
 import com.example.ui.theme.AvaCloneTheme
 import com.example.viewmodel.StudioTab
 import com.example.viewmodel.VoiceStudioViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -98,7 +114,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxSize(),
                         color = MaterialTheme.colorScheme.background
                     ) {
-                        AvaCloneRootScreen()
+                        AppContent(application)
                     }
                 }
             }
@@ -106,12 +122,64 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@Composable
+private fun AppContent(application: Application) {
+    val auth = remember { Firebase.auth }
+    var currentUser by remember { mutableStateOf(auth.currentUser) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    DisposableEffect(auth) {
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            currentUser = firebaseAuth.currentUser
+        }
+        auth.addAuthStateListener(listener)
+        onDispose { auth.removeAuthStateListener(listener) }
+    }
+
+    val user = currentUser
+    if (user == null) {
+        AuthScreen(
+            onAuthSuccess = {
+                currentUser = auth.currentUser
+            }
+        )
+    } else {
+        key(user.uid) {
+            val cloudRepository = remember(application) { CloudSyncRepository(application) }
+            val studioViewModel: VoiceStudioViewModel = viewModel(
+                key = user.uid,
+                factory = VoiceStudioViewModel.factory(application, cloudRepository)
+            )
+            LaunchedEffect(user.uid) {
+                studioViewModel.ensureCloudProfile(
+                    displayName = user.displayName ?: "",
+                    photoUrl = user.photoUrl?.toString()
+                )
+            }
+            AvaCloneRootScreen(
+                viewModel = studioViewModel,
+                onSignOut = {
+                    signOutFromFirebase(
+                        credentialManager = credentialManager,
+                        scope = scope,
+                        onSignOutComplete = { currentUser = null }
+                    )
+                }
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AvaCloneRootScreen(
-    viewModel: VoiceStudioViewModel = viewModel()
+    viewModel: VoiceStudioViewModel = viewModel(),
+    onSignOut: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    var showSignOutDialog by remember { mutableStateOf(false) }
     val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
     val studioControls by viewModel.studioControls.collectAsStateWithLifecycle()
     val cloningState by viewModel.cloningState.collectAsStateWithLifecycle()
@@ -427,6 +495,18 @@ fun AvaCloneRootScreen(
                             Text(
                                 text = "پشتیبان",
                                 style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { showSignOutDialog = true },
+                            modifier = Modifier.testTag("top_sign_out_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Logout,
+                                contentDescription = "خروج از حساب کاربری",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -839,5 +919,34 @@ fun AvaCloneRootScreen(
                 )
             }
         }
+    }
+
+    if (showSignOutDialog) {
+        AlertDialog(
+            onDismissRequest = { showSignOutDialog = false },
+            title = { Text("خروج از حساب گوگل") },
+            text = {
+                Text("آیا می‌خواهید از حساب کاربری خود خارج شوید؟ فایل‌های محلی و کلیدهای API رمزنگاری‌شده روی دستگاه باقی می‌مانند.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSignOutDialog = false
+                        onSignOut()
+                    },
+                    modifier = Modifier.testTag("confirm_sign_out_button")
+                ) {
+                    Text("خروج")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showSignOutDialog = false },
+                    modifier = Modifier.testTag("cancel_sign_out_button")
+                ) {
+                    Text("انصراف")
+                }
+            }
+        )
     }
 }

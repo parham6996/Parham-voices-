@@ -42,6 +42,9 @@ interface AudioSampleDao {
     @Query("UPDATE audio_samples SET voiceProfileId = :profileId WHERE id IN (:sampleIds)")
     suspend fun assignToProfile(sampleIds: List<Long>, profileId: Long)
 
+    @Query("UPDATE audio_samples SET voiceProfileId = NULL WHERE voiceProfileId = :profileId")
+    suspend fun clearVoiceProfileReference(profileId: Long)
+
     @Query("DELETE FROM audio_samples WHERE id = :id")
     suspend fun deleteById(id: Long)
 }

@@ -507,21 +507,42 @@ fun VoiceCloningScreen(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            AssistChip(
-                                                onClick = {},
-                                                label = { Text("کیفیت: ${sample.qualityScore}/100") }
-                                            )
-                                            if (!sample.detectedAccent.isNullOrBlank()) {
-                                                AssistChip(
-                                                    onClick = {},
-                                                    label = { Text("لهجه: ${sample.detectedAccent}") }
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f)
+                                            ) {
+                                                Text(
+                                                    text = "کیفیت: ${sample.qualityScore}/100",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                                 )
                                             }
+                                            if (!sample.detectedAccent.isNullOrBlank()) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = MaterialTheme.colorScheme.secondaryContainer
+                                                ) {
+                                                    Text(
+                                                        text = "لهجه: ${sample.detectedAccent}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                    )
+                                                }
+                                            }
                                             if (!sample.naturalPitchLabel.isNullOrBlank()) {
-                                                AssistChip(
-                                                    onClick = {},
-                                                    label = { Text("لحن: ${sample.naturalPitchLabel}") }
-                                                )
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = MaterialTheme.colorScheme.surface
+                                                ) {
+                                                    Text(
+                                                        text = "لحن: ${sample.naturalPitchLabel}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                         if (!sample.clarityNote.isNullOrBlank()) {

@@ -273,18 +273,22 @@ class DubbingFailoverEngine(
                     .post(payload.toString().toRequestBody("application/json".toMediaType()))
                     .build()
                 client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful && resp.body != null) {
-                        resp.body!!.byteStream().use { input ->
+                    val respBody = resp.body
+                    if (resp.isSuccessful && respBody != null) {
+                        respBody.byteStream().use { input ->
                             FileOutputStream(outputFile).use { out -> input.copyTo(out) }
                         }
                         if (outputFile.exists() && outputFile.length() > 500L) {
                             return@withContext true
+                        } else {
+                            outputFile.delete()
                         }
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                outputFile.delete()
                 Log.w(TAG, "Cloud character TTS at $baseUrl failed: ${e.message}")
             }
         }
@@ -366,7 +370,7 @@ class DubbingFailoverEngine(
         val sys = """
             تو کارگردان پادکست و کتاب صوتی نمایشی هستی.
             فقط JSON خالص با کلید "turns" برگردان:
-            {"turns":[{"speakerName":"راوی","character":"narrator","emotion":"warmly/calm/excited/happy/sad/crying/laughing/serious/whisper","text":"متن گفتار فارسی"}]}
+            {"turns":[{"speakerName":"راوی","character":"narrator","emotion":"neutral/happy/excited/calm/sad/crying/laughing/serious/whisper","text":"متن گفتار فارسی"}]}
             character فقط از: adult_male, adult_female, young_boy, young_girl, elder_male, elder_female, narrator
             emotion فقط از: neutral, happy, excited, calm, sad, crying, laughing, serious, whisper
         """.trimIndent()
@@ -402,7 +406,7 @@ class DubbingFailoverEngine(
                 .getJSONObject(0)
                 .getJSONObject("message")
                 .getString("content")
-            val arr = JSONObject(contentStr).optJSONArray("turns") ?: JSONArray()
+            val arr = extractJsonObject(contentStr).optJSONArray("turns") ?: JSONArray()
             val list = mutableListOf<PodcastDialogueTurn>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -641,19 +645,20 @@ class DubbingFailoverEngine(
             .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Gemini REST ${resp.code}: ${raw.take(120)}")
-            }
-            val text = JSONObject(raw)
-                .getJSONArray("candidates")
-                .getJSONObject(0)
-                .getJSONObject("content")
-                .getJSONArray("parts")
-                .getJSONObject(0)
-                .getString("text")
-            val json = JSONObject(text)
+        try {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty().replace(apiKey, "***")
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("Gemini REST ${resp.code}: ${raw.take(120)}")
+                }
+                val text = JSONObject(raw)
+                    .getJSONArray("candidates")
+                    .getJSONObject(0)
+                    .getJSONObject("content")
+                    .getJSONArray("parts")
+                    .getJSONObject(0)
+                    .getString("text")
+                val json = extractJsonObject(text)
             val isSfxOnly = json.optBoolean("isSoundEffectOnly", false)
             val emotion = VoiceEmotion.fromId(json.optString("detectedEmotion", "neutral"))
             val archetype = VoiceCharacterArchetype.fromId(json.optString("speakerCharacter", "adult_male"))
@@ -686,6 +691,12 @@ class DubbingFailoverEngine(
                 engineUsedName = "Gemini API شخصی",
                 failoverOccurred = failoverOccurred
             )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val safeMsg = (e.message ?: "خطای ارتباط با Gemini").replace(apiKey, "***")
+            throw IllegalStateException(safeMsg)
         }
     }
 
@@ -816,7 +827,7 @@ class DubbingFailoverEngine(
                 .getJSONObject(0)
                 .getJSONObject("message")
                 .getString("content")
-            val parsed = JSONObject(contentJsonStr)
+            val parsed = extractJsonObject(contentJsonStr)
             val isSfxOnly = parsed.optBoolean("isSoundEffectOnly", false)
             val hasSpeech = !isSfxOnly && parsed.optBoolean("hasSpeech", true)
             val emotion = VoiceEmotion.fromId(parsed.optString("detectedEmotion", prosodyHint.inferredEmotion.id))
@@ -1105,14 +1116,34 @@ class DubbingFailoverEngine(
                 throw IllegalStateException("خطا در ترجمه شبکه (${resp.code})")
             }
             val outer = JSONArray(raw)
-            val segments = outer.getJSONArray(0)
+            val segments = outer.optJSONArray(0) ?: return "" to "auto"
             val sb = StringBuilder()
             for (i in 0 until segments.length()) {
-                val seg = segments.getJSONArray(i)
+                val seg = segments.optJSONArray(i) ?: continue
                 sb.append(seg.optString(0, ""))
             }
             val detectedLang = outer.optString(2, "auto")
             return sb.toString().trim() to detectedLang
+        }
+    }
+
+    internal fun extractJsonObject(raw: String): JSONObject = JSONObject(sliceJsonObjectString(raw))
+
+    companion object {
+        internal fun sliceJsonObjectString(raw: String): String {
+            val cleaned = raw.trim()
+                .removePrefix("```json")
+                .removePrefix("```JSON")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val firstBrace = cleaned.indexOf('{')
+            val lastBrace = cleaned.lastIndexOf('}')
+            return if (firstBrace >= 0 && lastBrace > firstBrace) {
+                cleaned.substring(firstBrace, lastBrace + 1)
+            } else {
+                cleaned
+            }
         }
     }
 

@@ -379,14 +379,28 @@ fun AudioPlaybackCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                AssistChip(
-                    onClick = {},
-                    label = { Text("لحن: ${String.format(Locale.US, "%.2fx", speech.pitch)}") }
-                )
-                AssistChip(
-                    onClick = {},
-                    label = { Text("سرعت: ${String.format(Locale.US, "%.2fx", speech.speed)}") }
-                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Text(
+                        text = "لحن: ${String.format(Locale.US, "%.2fx", speech.pitch)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Text(
+                        text = "سرعت: ${String.format(Locale.US, "%.2fx", speech.speed)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))

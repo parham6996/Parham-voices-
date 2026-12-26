@@ -100,6 +100,9 @@ fun Studio3DScreen(
     fun pushSceneParams(wv: WebView?) {
         wv ?: return
         if (!isStudioReady) return
+        val safeEnergy = if (audioEnergy.isFinite()) audioEnergy.coerceIn(0f, 1f) else 0f
+        val safePitch = if (pitch.isFinite()) pitch.coerceIn(0.5f, 2f) else 1f
+        val safeSpeed = if (speed.isFinite()) speed.coerceIn(0.5f, 2f) else 1f
         wv.evaluateJavascript(
             """
             window.Studio3D && (
@@ -107,7 +110,7 @@ fun Studio3DScreen(
               window.Studio3D.setLighting('${selectedLighting.id}'),
               window.Studio3D.setMaterial('${selectedMaterial.id}'),
               window.Studio3D.setAutoRotate(${autoRotate}),
-              window.Studio3D.setLiveTelemetry($audioEnergy, $pitch, $speed, $isAudioActive)
+              window.Studio3D.setLiveTelemetry($safeEnergy, $safePitch, $safeSpeed, $isAudioActive)
             );
             """.trimIndent(),
             null
@@ -120,8 +123,11 @@ fun Studio3DScreen(
 
     LaunchedEffect(isStudioReady, audioEnergy, pitch, speed, isAudioActive) {
         if (isStudioReady) {
+            val safeEnergy = if (audioEnergy.isFinite()) audioEnergy.coerceIn(0f, 1f) else 0f
+            val safePitch = if (pitch.isFinite()) pitch.coerceIn(0.5f, 2f) else 1f
+            val safeSpeed = if (speed.isFinite()) speed.coerceIn(0.5f, 2f) else 1f
             webViewRef?.evaluateJavascript(
-                "window.Studio3D && window.Studio3D.setLiveTelemetry($audioEnergy, $pitch, $speed, $isAudioActive);",
+                "window.Studio3D && window.Studio3D.setLiveTelemetry($safeEnergy, $safePitch, $safeSpeed, $isAudioActive);",
                 null
             )
         }
@@ -129,7 +135,11 @@ fun Studio3DScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            webViewRef?.destroy()
+            webViewRef?.apply {
+                stopLoading()
+                removeJavascriptInterface("AndroidBridge")
+                destroy()
+            }
             webViewRef = null
         }
     }
@@ -187,7 +197,7 @@ fun Studio3DScreen(
                                 request: WebResourceRequest?,
                                 error: WebResourceError?
                             ) {
-                                if (request?.isForMainFrame == true) {
+                                if (request?.isForMainFrame == true && !isStudioReady) {
                                     studioError = error?.description?.toString()
                                         ?: "خطا در بارگذاری صحنه سه‌بعدی"
                                 }
@@ -319,7 +329,10 @@ fun Studio3DScreen(
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Spacer(modifier = Modifier.height(10.dp))
-                        Button(onClick = { reloadNonce++ }) {
+                        Button(
+                            onClick = { reloadNonce++ },
+                            modifier = Modifier.testTag("threejs_retry_button")
+                        ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("تلاش مجدد")

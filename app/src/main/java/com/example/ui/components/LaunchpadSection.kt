@@ -377,13 +377,14 @@ fun LaunchpadAndGenreBeatsCard(
                                 IconButton(
                                     onClick = { onTogglePreviewGenreBeat(genre) },
                                     modifier = Modifier
-                                        .size(36.dp)
+                                        .size(48.dp)
                                         .testTag("preview_genre_${genre.id}")
                                 ) {
                                     Icon(
                                         imageVector = if (isPreviewing) Icons.Default.Stop else Icons.Default.PlayArrow,
                                         contentDescription = "پخش نمونه ${genre.titleFa}",
-                                        tint = if (isPreviewing) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                                        tint = if (isPreviewing) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(22.dp)
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(4.dp))

@@ -11,12 +11,22 @@ import com.example.domain.SpeechLanguage
 import com.example.domain.VoiceCharacterArchetype
 import com.example.domain.VoiceEmotion
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -27,6 +37,24 @@ import org.json.JSONObject
 import java.io.File
 
 private const val TAG = "GeminiVoiceStudioAi"
+private const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
+private const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded"
+)
 
 data class PodcastDialogueTurn(
     val speakerName: String,
@@ -36,6 +64,42 @@ data class PodcastDialogueTurn(
 )
 
 class GeminiVoiceStudioAi {
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(primaryTimeoutMs) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model timed out after ${primaryTimeoutMs}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) throw e
+            Log.w(TAG, "Primary model hit transient error; falling back", e)
+        }
+        return withTimeout(fallbackTimeoutMs) { block(fallback) }
+    }
 
     private val audioQualitySchema = Schema.obj(
         properties = mapOf(
@@ -47,33 +111,44 @@ class GeminiVoiceStudioAi {
         )
     )
 
-    private val qualityAnalyzerModel by lazy {
+    private fun buildQualityModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = audioQualitySchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
             }
+        )
+
+    private val qualityAnalyzerPrimary by lazy { buildQualityModel(PRIMARY_MODEL_NAME, ThinkingLevel.LOW) }
+    private val qualityAnalyzerFallback by lazy { buildQualityModel(FALLBACK_MODEL_NAME, ThinkingLevel.MINIMAL) }
+
+    private val scriptSystemInstruction: Content = content {
+        text(
+            """
+            تو متخصص زبان‌شناسی فارسی، گویش‌های ایرانی و کارگردانی صدا (Voice Directing) هستی.
+            وظیفه تو بازنویسی ظریف و طبیعی متن فارسی کاربر بر اساس لهجه انتخاب‌شده و احساس مورد نظر است، بدون اینکه معنی اصلی جمله تغییر کند.
+            قوانین:
+            1. اگر لهجه غیررسمی مثل تهرانی، شیرازی، اصفهانی، مشهدی، تبریزی، گیلکی یا بندری انتخاب شده، واژگان، افعال و علائم نگارشی (مثل مکث، علامت تعجب یا سه‌نقطه) را طوری تنظیم کن که هنگام خوانده شدن توسط مدل گفتاری، لهجه و آهنگ کلام کاملاً طبیعی و ایرانی به نظر برسد.
+            2. بر اساس احساس انتخاب‌شده، فقط در ابتدای جمله یا نقاط طبیعی مکث، تگ صوتی مناسب مدل eleven_v3 را در صورت وجود اضافه کن (مثل [cheerfully]، [excited]، [calmly]، [sorrowfully]، [crying]، [laughs]، [firmly]، [whispers] یا [pause]) و متن فارسی را کامل برگردان.
+            3. خروجی باید فقط متن نهایی آماده برای خواندن باشد؛ هیچ توضیح اضافه‌ای ننویس.
+            """.trimIndent()
         )
     }
 
-    private val scriptAdapterModel by lazy {
+    private fun buildScriptModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            systemInstruction = content {
-                text(
-                    """
-                    تو متخصص زبان‌شناسی فارسی، گویش‌های ایرانی و کارگردانی صدا (Voice Directing) هستی.
-                    وظیفه تو بازنویسی ظریف و طبیعی متن فارسی کاربر بر اساس لهجه انتخاب‌شده و احساس مورد نظر است، بدون اینکه معنی اصلی جمله تغییر کند.
-                    قوانین:
-                    1. اگر لهجه غیررسمی مثل تهرانی، شیرازی، اصفهانی، مشهدی، تبریزی، گیلکی یا بندری انتخاب شده، واژگان، افعال و علائم نگارشی (مثل مکث، علامت تعجب یا سه‌نقطه) را طوری تنظیم کن که هنگام خوانده شدن توسط مدل گفتاری، لهجه و آهنگ کلام کاملاً طبیعی و ایرانی به نظر برسد.
-                    2. بر اساس احساس انتخاب‌شده، فقط در ابتدای جمله یا نقاط طبیعی مکث، تگ صوتی مناسب مدل eleven_v3 را در صورت وجود اضافه کن (مثل [cheerfully]، [excited]، [calmly]، [sorrowfully]، [crying]، [laughs]، [firmly]، [whispers] یا [pause]) و متن فارسی را کامل برگردان.
-                    3. خروجی باید فقط متن نهایی آماده برای خواندن باشد؛ هیچ توضیح اضافه‌ای ننویس.
-                    """.trimIndent()
-                )
+            modelName = modelName,
+            systemInstruction = scriptSystemInstruction,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
             }
         )
-    }
+
+    private val scriptAdapterPrimary by lazy { buildScriptModel(PRIMARY_MODEL_NAME, ThinkingLevel.LOW) }
+    private val scriptAdapterFallback by lazy { buildScriptModel(FALLBACK_MODEL_NAME, ThinkingLevel.MINIMAL) }
 
     suspend fun analyzeVoiceSample(file: File, mimeType: String): AudioQualityAnalysis =
         withContext(Dispatchers.IO) {
@@ -91,22 +166,30 @@ class GeminiVoiceStudioAi {
                 else -> "audio/mpeg"
             }
 
+            val promptContent = content {
+                inlineData(bytes, resolvedMime)
+                text(
+                    """
+                    این نمونه صدای فارسی را برای آموزش و کلونینگ صدا (Voice Cloning) بررسی کن.
+                    میزان وضوح، نویز پس‌زمینه، لهجه فارسی گوینده، زیر و بمی طبیعی صدا و یک پیشنهاد کاربردی برای بهبود کیفیت کلون صدا را به زبان فارسی ارزیابی کن.
+                    """.trimIndent()
+                )
+            }
+
             try {
-                val response = withTimeout(60_000L) {
-                    qualityAnalyzerModel.generateContent(
-                        content {
-                            inlineData(bytes, resolvedMime)
-                            text(
-                                """
-                                این نمونه صدای فارسی را برای آموزش و کلونینگ صدا (Voice Cloning) بررسی کن.
-                                میزان وضوح، نویز پس‌زمینه، لهجه فارسی گوینده، زیر و بمی طبیعی صدا و یک پیشنهاد کاربردی برای بهبود کیفیت کلون صدا را به زبان فارسی ارزیابی کن.
-                                """.trimIndent()
-                            )
-                        }
-                    )
+                val jsonText = runWithFallback(
+                    primary = qualityAnalyzerPrimary,
+                    fallback = qualityAnalyzerFallback
+                ) { model ->
+                    val buffer = StringBuilder()
+                    model.generateContentStream(promptContent).collect { chunk ->
+                        buffer.append(chunk.text.orEmpty())
+                    }
+                    buffer.toString()
                 }
-                val jsonText = response.text
-                    ?: throw IllegalStateException("پاسخی از مدل تحلیل صدا دریافت نشد.")
+                if (jsonText.isBlank()) {
+                    throw IllegalStateException("پاسخی از مدل تحلیل صدا دریافت نشد.")
+                }
                 val json = JSONObject(jsonText)
                 AudioQualityAnalysis(
                     qualityScore = json.optInt("qualityScore", 75).coerceIn(0, 100),
@@ -148,10 +231,17 @@ class GeminiVoiceStudioAi {
             فقط متن نهایی آماده گویندگی به زبان هدف را بدون هیچ توضیح اضافه‌ای برگردان.
         """.trimIndent()
 
-        val response = withTimeout(45_000L) {
-            scriptAdapterModel.generateContent(prompt)
+        val text = runWithFallback(
+            primary = scriptAdapterPrimary,
+            fallback = scriptAdapterFallback
+        ) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            buffer.toString()
         }
-        response.text?.trim()?.takeIf { it.isNotBlank() } ?: rawText
+        text.trim().takeIf { it.isNotBlank() } ?: rawText
     }
 
     suspend fun generatePersianSingingLyrics(
@@ -171,11 +261,18 @@ class GeminiVoiceStudioAi {
             در نقاط مناسب تگ‌های آوایی مثل [melodic]، [softly] یا [pause] بگذار. فقط متن ترانه را برگردان.
         """.trimIndent()
 
-        val response = withTimeout(45_000L) {
-            scriptAdapterModel.generateContent(prompt)
+        val text = runWithFallback(
+            primary = scriptAdapterPrimary,
+            fallback = scriptAdapterFallback
+        ) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            buffer.toString()
         }
-        response.text?.trim()?.takeIf { it.isNotBlank() }
-            ?: "[melodic] شبِ آروم و ستاره، یادِ تو توو دلِ ما\nبا صدایِ گرمِ بارون، می‌خونم از قصه‌ها..."
+        text.trim().takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("پاسخ تولید ترانه خالی بود.")
     }
 
     private val dubbingTranslationSchema = Schema.obj(
@@ -193,66 +290,91 @@ class GeminiVoiceStudioAi {
         )
     )
 
+    private fun buildDubbingModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = dubbingTranslationSchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
+            }
+        )
+
+    private val dubbingPrimary by lazy { buildDubbingModel(PRIMARY_MODEL_NAME, ThinkingLevel.LOW) }
+    private val dubbingFallback by lazy { buildDubbingModel(FALLBACK_MODEL_NAME, ThinkingLevel.MINIMAL) }
+
     suspend fun translateAudioToPersianDubbing(
         audioBytes: ByteArray,
         mimeType: String = "audio/wav",
-        modelName: String = "gemini-3.8-flash",
+        modelName: String = PRIMARY_MODEL_NAME,
         targetAccent: PersianAccent = PersianAccent.TEHRANI,
         toneStyle: DubbingToneStyle = DubbingToneStyle.CINEMA_NATURAL,
         cinemaStyle: CinemaDubbingStyle = CinemaDubbingStyle.NATURAL_CINEMA,
         dialogueContextHint: String = "",
         expressiveness: Float = 0.78f,
-        timeoutMs: Long = 22_000L
+        timeoutMs: Long = PRIMARY_TIMEOUT_MS
     ): DubbingTranslationResult = withContext(Dispatchers.IO) {
         if (audioBytes.size > 18 * 1024 * 1024) {
             throw IllegalArgumentException("حجم فایل یا قطعه صوتی برای ترجمه فوری باید کمتر از ۱۸ مگابایت باشد.")
         }
-        val model = Firebase.ai.generativeModel(
-            modelName = modelName,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = dubbingTranslationSchema
-            }
-        )
+        val primaryModel = when (modelName) {
+            PRIMARY_MODEL_NAME -> dubbingPrimary
+            FALLBACK_MODEL_NAME -> dubbingFallback
+            else -> buildDubbingModel(
+                modelName = modelName,
+                level = if (modelName == FALLBACK_MODEL_NAME) ThinkingLevel.MINIMAL else ThinkingLevel.LOW
+            )
+        }
         val contextSection = if (dialogueContextHint.isNotBlank()) {
             "\nحافظه دیالوگ و کاراکترهای قبلی:\n$dialogueContextHint\n"
         } else {
             ""
         }
-        val response = withTimeout(timeoutMs) {
-            model.generateContent(
-                content {
-                    inlineData(audioBytes, mimeType)
-                    text(
-                        """
-                        تو یک «مدیر دوبلاژ و صداپیشه حرفه‌ای سینمای ایران» هستی.
-                        به این قطعه صوتی دقیقاً از نظر لحن، احساس، جنسیت/سن گوینده، گریه/خنده و افکت‌های محیطی گوش بده.
+        val promptContent = content {
+            inlineData(audioBytes, mimeType)
+            text(
+                """
+                تو یک «مدیر دوبلاژ و صداپیشه حرفه‌ای سینمای ایران» هستی.
+                به این قطعه صوتی دقیقاً از نظر لحن، احساس، جنسیت/سن گوینده، گریه/خنده و افکت‌های محیطی گوش بده.
 
-                        گویش هدف: ${targetAccent.titleFa} (${targetAccent.stylePromptHint})
-                        سبک بیان: ${toneStyle.titleFa} (${toneStyle.directorHint})
-                        استایل سینمایی: ${cinemaStyle.titleFa} (${cinemaStyle.promptDirective})
-                        شدت احساس و بازیگری: ${(expressiveness * 100).toInt()}%
-                        $contextSection
-                        قوانین طلایی و بسیار مهم:
-                        1. افکت‌های صوتی مثل صدای انفجار، شلیک، آژیر، برخورد، موسیقی بدون کلام یا همهمه را اصلاً دوبله نکن! در آن صورت hasSpeech را false و isSoundEffectOnly را true بگذار تا صدای اصلی فیلم دست‌نخورده پخش شود. فقط زمانی دوبله کن که گفتار واقعی انسان وجود دارد.
-                        2. جنسیت و سن گوینده را دقیقاً از صدای اصلی تشخیص بده و در speakerCharacter یکی از این موارد را بگذار:
-                           adult_male (مرد بالغ), adult_female (زن بالغ), young_boy (پسر نوجوان), young_girl (دختربچه/کودک), elder_male (مرد مسن), elder_female (زن مسن), narrator (راوی).
-                        3. احساس واقعی گوینده را تشخیص بده (اگر گریه/هق‌هق می‌کند crying، اگر می‌خندد laughing، اگر فریاد می‌زند shouting، اگر ترسیده fearful):
-                           neutral, happy, excited, calm, sad, crying, laughing, fearful, shouting, serious, whisper.
-                        4. در persianTranslation جمله را شیک، زنده، طبیعی و سینمایی به فارسی دوبله کن (متناسب با هم‌زمانی دهان بازیگر، نه کتابی و رباتیک).
-                        5. در expressiveActingText همان جمله را با تگ بازیگری مناسب مدل eleven_v3 مثل [crying] [sobbing]، [laughs]، [gasps]، [shouts]، [excited]، [sorrowfully]، [whispers] و مکث‌های انسانی (... و ،) آماده اجرا کن.
-                        """.trimIndent()
-                    )
-                }
+                گویش هدف: ${targetAccent.titleFa} (${targetAccent.stylePromptHint})
+                سبک بیان: ${toneStyle.titleFa} (${toneStyle.directorHint})
+                استایل سینمایی: ${cinemaStyle.titleFa} (${cinemaStyle.promptDirective})
+                شدت احساس و بازیگری: ${(expressiveness * 100).toInt()}%
+                $contextSection
+                قوانین طلایی و بسیار مهم:
+                1. افکت‌های صوتی مثل صدای انفجار، شلیک، آژیر، برخورد، موسیقی بدون کلام یا همهمه را اصلاً دوبله نکن! در آن صورت hasSpeech را false و isSoundEffectOnly را true بگذار تا صدای اصلی فیلم دست‌نخورده پخش شود. فقط زمانی دوبله کن که گفتار واقعی انسان وجود دارد.
+                2. جنسیت و سن گوینده را دقیقاً از صدای اصلی تشخیص بده و در speakerCharacter یکی از این موارد را بگذار:
+                   adult_male (مرد بالغ), adult_female (زن بالغ), young_boy (پسر نوجوان), young_girl (دختربچه/کودک), elder_male (مرد مسن), elder_female (زن مسن), narrator (راوی).
+                3. احساس واقعی گوینده را تشخیص بده (اگر گریه/هق‌هق می‌کند crying، اگر می‌خندد laughing، اگر فریاد می‌زند shouting، اگر ترسیده fearful):
+                   neutral, happy, excited, calm, sad, crying, laughing, fearful, shouting, serious, whisper.
+                4. در persianTranslation جمله را شیک، زنده، طبیعی و سینمایی به فارسی دوبله کن (متناسب با هم‌زمانی دهان بازیگر، نه کتابی و رباتیک).
+                5. در expressiveActingText همان جمله را با تگ بازیگری مناسب مدل eleven_v3 مثل [crying] [sobbing]، [laughs]، [gasps]، [shouts]، [excited]، [sorrowfully]، [whispers] و مکث‌های انسانی (... و ،) آماده اجرا کن.
+                """.trimIndent()
             )
         }
-        val jsonText = response.text ?: return@withContext DubbingTranslationResult(
-            hasSpeech = false,
-            detectedLanguage = "نامشخص",
-            originalTranscript = "",
-            persianTranslation = "",
-            engineUsedName = modelName
-        )
+        val jsonText = runWithFallback(
+            primary = primaryModel,
+            fallback = dubbingFallback,
+            primaryTimeoutMs = timeoutMs.coerceIn(10_000L, PRIMARY_TIMEOUT_MS),
+            fallbackTimeoutMs = FALLBACK_TIMEOUT_MS
+        ) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(promptContent).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            buffer.toString()
+        }
+        if (jsonText.isBlank()) {
+            return@withContext DubbingTranslationResult(
+                hasSpeech = false,
+                detectedLanguage = "نامشخص",
+                originalTranscript = "",
+                persianTranslation = "",
+                engineUsedName = modelName
+            )
+        }
         val json = JSONObject(jsonText)
         val isSfxOnly = json.optBoolean("isSoundEffectOnly", false)
         val hasSpeech = !isSfxOnly && json.optBoolean("hasSpeech", false)
@@ -304,19 +426,26 @@ class GeminiVoiceStudioAi {
         )
     )
 
+    private fun buildPodcastModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = podcastSchema
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
+            }
+        )
+
+    private val podcastPrimary by lazy { buildPodcastModel(PRIMARY_MODEL_NAME, ThinkingLevel.LOW) }
+    private val podcastFallback by lazy { buildPodcastModel(FALLBACK_MODEL_NAME, ThinkingLevel.MINIMAL) }
+
     suspend fun generateMultiCharacterPodcastScript(
         topicOrBookExcerpt: String,
         episodeMode: String,
         accent: PersianAccent,
         turnCount: Int = 6
     ): List<PodcastDialogueTurn> = withContext(Dispatchers.IO) {
-        val model = Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = podcastSchema
-            }
-        )
         val prompt = """
             تو کارگردان حرفه‌ای پادکست و کتاب صوتی نمایشی هستی.
             نوع تولید: $episodeMode
@@ -332,10 +461,17 @@ class GeminiVoiceStudioAi {
             - برای هر نوبت character را از این لیست انتخاب کن: adult_male, adult_female, young_boy, young_girl, elder_male, elder_female, narrator
         """.trimIndent()
 
-        val resp = withTimeout(45_000L) {
-            model.generateContent(prompt)
+        val jsonStr = runWithFallback(
+            primary = podcastPrimary,
+            fallback = podcastFallback
+        ) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+            buffer.toString()
         }
-        val jsonStr = resp.text ?: return@withContext emptyList()
+        if (jsonStr.isBlank()) return@withContext emptyList()
         val arr: JSONArray = JSONObject(jsonStr).optJSONArray("turns") ?: JSONArray()
         val turns = mutableListOf<PodcastDialogueTurn>()
         for (i in 0 until arr.length()) {
@@ -352,32 +488,39 @@ class GeminiVoiceStudioAi {
         turns
     }
 
+    private val supportSystemInstruction: Content = content {
+        text(
+            """
+            تو «همیار ParHam VoiCe» هستی؛ دستیار هوشمند و پشتیبان تخصصی اپلیکیشن کلونینگ صدای شخصی و دوبله هوشمند «ParHam VoiCe».
+            تو تمام مکالمه‌های قبلی را به خاطر می‌سپاری و از وضعیت فعلی استودیوی کاربر آگاهی داری تا در راهنمایی‌های چندمرحله‌ای، تنظیم لهجه‌های فارسی، درگاه‌های بدون فیلترشکن ایران (AvalAI، Liara، GapGPT، Metis)، بهبود دیتاست صوتی و عیب‌یابی فنی دقیقاً متناسب با شرایط واقعی کاربر کمک کنی.
+
+            لحن پاسخ‌ها: صمیمی، دقیق، کوتاه‌گو و ساختارمند به زبان فارسی.
+            """.trimIndent()
+        )
+    }
+
+    private fun buildSupportModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            systemInstruction = supportSystemInstruction,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig { thinkingLevel = level }
+            }
+        )
+
+    private val supportPrimary by lazy { buildSupportModel(PRIMARY_MODEL_NAME, ThinkingLevel.LOW) }
+    private val supportFallback by lazy { buildSupportModel(FALLBACK_MODEL_NAME, ThinkingLevel.MINIMAL) }
+
     fun streamSupportChat(
         userMessage: String,
         priorHistory: List<ChatMessageEntity>,
         studioContextSummary: String
     ): Flow<String> = flow {
-        val supportModel = Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            systemInstruction = content {
-                text(
-                    """
-                    تو «همیار ParHam VoiCe» هستی؛ دستیار هوشمند و پشتیبان تخصصی اپلیکیشن کلونینگ صدای شخصی و دوبله هوشمند «ParHam VoiCe».
-                    تو تمام مکالمه‌های قبلی را به خاطر می‌سپاری و از وضعیت فعلی استودیوی کاربر آگاهی داری تا در راهنمایی‌های چندمرحله‌ای، تنظیم لهجه‌های فارسی، درگاه‌های بدون فیلترشکن ایران (AvalAI، Liara، GapGPT، Metis)، بهبود دیتاست صوتی و عیب‌یابی فنی دقیقاً متناسب با شرایط واقعی کاربر کمک کنی.
-
-                    لحن پاسخ‌ها: صمیمی، دقیق، کوتاه‌گو و ساختارمند به زبان فارسی.
-                    """.trimIndent()
-                )
-            }
-        )
-
         val mappedHistory = priorHistory.takeLast(20).map { msg ->
             content(role = if (msg.role == "user") "user" else "model") {
                 text(msg.text)
             }
         }
-
-        val chat = supportModel.startChat(history = mappedHistory)
         val contextualPrompt = """
             [وضعیت لحظه‌ای استودیوی کاربر]
             $studioContextSummary
@@ -386,17 +529,44 @@ class GeminiVoiceStudioAi {
             $userMessage
         """.trimIndent()
 
-        val accumulated = StringBuilder()
-        withTimeout(60_000L) {
+        var emittedAny = false
+        try {
+            withTimeout(PRIMARY_TIMEOUT_MS) {
+                val chat = supportPrimary.startChat(history = mappedHistory)
+                val accumulated = StringBuilder()
+                chat.sendMessageStream(contextualPrompt).collect { chunk ->
+                    val part = chunk.text.orEmpty()
+                    if (part.isNotEmpty()) {
+                        emittedAny = true
+                        accumulated.append(part)
+                        emit(accumulated.toString())
+                    }
+                }
+            }
+            if (emittedAny) return@flow
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (emittedAny) throw e
+            Log.w(TAG, "Support chat primary timed out; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (emittedAny || !isTransientAiFailure(e)) throw e
+            Log.w(TAG, "Support chat primary hit transient error; falling back", e)
+        }
+
+        val fallbackAccumulated = StringBuilder()
+        withTimeout(FALLBACK_TIMEOUT_MS) {
+            val chat = supportFallback.startChat(history = mappedHistory)
             chat.sendMessageStream(contextualPrompt).collect { chunk ->
                 val part = chunk.text.orEmpty()
                 if (part.isNotEmpty()) {
-                    accumulated.append(part)
-                    emit(accumulated.toString())
+                    fallbackAccumulated.append(part)
+                    emit(fallbackAccumulated.toString())
                 }
             }
         }
-        if (accumulated.isBlank()) {
+        if (fallbackAccumulated.isBlank()) {
             throw IllegalStateException("پاسخ پشتیبانی خالی بود.")
         }
     }.flowOn(Dispatchers.IO)

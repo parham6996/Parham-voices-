@@ -80,41 +80,55 @@ object AudioWaveformExtractor {
             val bufferInfo = MediaCodec.BufferInfo()
             var sawInputEos = false
             var sawOutputEos = false
+            var stallCount = 0
 
             try {
-                while (!sawOutputEos) {
+                while (!sawOutputEos && stallCount < 250) {
+                    var madeProgress = false
                     if (!sawInputEos) {
                         val inIdx = codec.dequeueInputBuffer(8_000)
                         if (inIdx >= 0) {
-                            val inBuf = codec.getInputBuffer(inIdx)!!
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(
-                                    inIdx,
-                                    0,
-                                    0,
-                                    0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                                )
-                                sawInputEos = true
+                            madeProgress = true
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                val sampleSize = extractor.readSampleData(inBuf, 0)
+                                if (sampleSize < 0) {
+                                    codec.queueInputBuffer(
+                                        inIdx,
+                                        0,
+                                        0,
+                                        0L,
+                                        MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                    )
+                                    sawInputEos = true
+                                } else {
+                                    codec.queueInputBuffer(
+                                        inIdx,
+                                        0,
+                                        sampleSize,
+                                        extractor.sampleTime.coerceAtLeast(0L),
+                                        0
+                                    )
+                                    extractor.advance()
+                                }
                             } else {
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                                extractor.advance()
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                             }
                         }
                     }
 
                     val outIdx = codec.dequeueOutputBuffer(bufferInfo, 8_000)
                     if (outIdx >= 0) {
-                        val outBuf = codec.getOutputBuffer(outIdx)!!
-                        val bytes = if (bufferInfo.size > 0) {
+                        madeProgress = true
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        val bytes = if (outBuf != null && bufferInfo.size > 0) {
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
                             ByteArray(bufferInfo.size).also { outBuf.get(it) }
                         } else {
                             ByteArray(0)
                         }
-                        outBuf.clear()
+                        outBuf?.clear()
                         codec.releaseOutputBuffer(outIdx, false)
 
                         if (bytes.isNotEmpty()) {
@@ -141,7 +155,10 @@ object AudioWaveformExtractor {
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             sawOutputEos = true
                         }
+                    } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        madeProgress = true
                     }
+                    if (madeProgress) stallCount = 0 else stallCount++
                 }
             } finally {
                 try {

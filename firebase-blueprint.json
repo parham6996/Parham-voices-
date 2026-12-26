@@ -1,0 +1,107 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated ParHam VoiCe user preferences and non-secret studio state.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID owning this profile." },
+        "displayName": { "type": "string", "description": "User display name (1-100 chars)." },
+        "photoUrl": { "type": "string", "description": "Optional Google profile photo URL (<=500 chars)." },
+        "preferredAccentId": { "type": "string", "description": "Selected Persian accent identifier." },
+        "preferredLanguageId": { "type": "string", "description": "Selected studio speech language identifier." },
+        "preferredEmotionId": { "type": "string", "description": "Selected studio voice emotion identifier." },
+        "preferredDubModeId": { "type": "string", "description": "Selected dubbing output mode identifier." },
+        "preferredDubEngineId": { "type": "string", "description": "Selected dubbing engine method identifier." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Immutable server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "displayName", "preferredAccentId", "preferredLanguageId", "preferredEmotionId", "preferredDubModeId", "preferredDubEngineId", "createdAt", "updatedAt"]
+    },
+    "CloudVoiceProfile": {
+      "title": "CloudVoiceProfile",
+      "description": "Metadata for a cloned or synced voice profile owned by the user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID owning this voice profile." },
+        "elevenLabsVoiceId": { "type": "string", "description": "Remote voice identifier (1-128 chars)." },
+        "name": { "type": "string", "description": "Voice profile display name (1-100 chars)." },
+        "description": { "type": "string", "description": "Optional profile description (<=500 chars)." },
+        "accentId": { "type": "string", "description": "Accent identifier (1-40 chars)." },
+        "sampleCount": { "type": "integer", "description": "Number of training samples (0-500)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Immutable server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "elevenLabsVoiceId", "name", "description", "accentId", "sampleCount", "createdAt", "updatedAt"]
+    },
+    "CloudSpeechRecord": {
+      "title": "CloudSpeechRecord",
+      "description": "Metadata for a synthesized speech or singing script (audio stays local on device).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID owning this record." },
+        "voiceName": { "type": "string", "description": "Voice name used for generation (1-100 chars)." },
+        "originalText": { "type": "string", "description": "Original prompt or lyrics (<=4000 chars)." },
+        "adaptedText": { "type": "string", "description": "Accent/emotion adapted text (<=5000 chars)." },
+        "accentId": { "type": "string", "description": "Accent identifier (1-40 chars)." },
+        "emotionId": { "type": "string", "description": "Emotion identifier (1-40 chars)." },
+        "pitch": { "type": "number", "description": "Pitch multiplier (0.5 to 2.0)." },
+        "speed": { "type": "number", "description": "Speed multiplier (0.5 to 2.0)." },
+        "stability": { "type": "number", "description": "Stability slider (0.0 to 1.0)." },
+        "similarityBoost": { "type": "number", "description": "Similarity boost slider (0.0 to 1.0)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Immutable server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "voiceName", "originalText", "adaptedText", "accentId", "emotionId", "pitch", "speed", "stability", "similarityBoost", "createdAt", "updatedAt"]
+    },
+    "CloudChatMessage": {
+      "title": "CloudChatMessage",
+      "description": "Support assistant conversation turn owned by the user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID owning this chat message." },
+        "role": { "type": "string", "enum": ["user", "model"], "description": "Message speaker role." },
+        "text": { "type": "string", "description": "Message content (1-8000 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Immutable server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "role", "text", "createdAt"]
+    },
+    "CloudPodcastScript": {
+      "title": "CloudPodcastScript",
+      "description": "Metadata summary for a generated multi-character podcast/audiobook script.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID owning this script." },
+        "title": { "type": "string", "description": "Episode topic or title summary (1-160 chars)." },
+        "episodeMode": { "type": "string", "description": "Podcast mode identifier (1-60 chars)." },
+        "accentId": { "type": "string", "description": "Accent identifier (1-40 chars)." },
+        "turnsCount": { "type": "integer", "description": "Number of dialogue turns (1-50)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Immutable server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "title", "episodeMode", "accentId", "turnsCount", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user non-secret studio profile and default voice/dubbing preferences."
+    },
+    "/users/{userId}/voiceProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/CloudVoiceProfile" },
+      "description": "User-owned cloned and synced voice profile metadata."
+    },
+    "/users/{userId}/speechRecords/{speechId}": {
+      "schema": { "$ref": "#/entities/CloudSpeechRecord" },
+      "description": "User-owned synthesized speech script history metadata."
+    },
+    "/users/{userId}/chatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/CloudChatMessage" },
+      "description": "User-owned AI support assistant chat history."
+    },
+    "/users/{userId}/podcastScripts/{scriptId}": {
+      "schema": { "$ref": "#/entities/CloudPodcastScript" },
+      "description": "User-owned podcast/audiobook script history summaries."
+    }
+  }
+}

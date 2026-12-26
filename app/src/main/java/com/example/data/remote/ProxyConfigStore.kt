@@ -89,19 +89,28 @@ object ProxyConfigStore {
             .apply()
     }
 
+    private fun createRedactingLoggingInterceptor(): HttpLoggingInterceptor {
+        val keyRegex = Regex("([?&]key=)[^&\\s]+", RegexOption.IGNORE_CASE)
+        return HttpLoggingInterceptor { message ->
+            android.util.Log.d("ParHamHttp", message.replace(keyRegex, "$1***REDACTED***"))
+        }.apply {
+            level = HttpLoggingInterceptor.Level.BASIC
+            redactHeader("Authorization")
+            redactHeader("Proxy-Authorization")
+            redactHeader("xi-api-key")
+        }
+    }
+
     /**
      * Direct OkHttp client that bypasses app proxy settings (ideal for Iranian domestic AI gateways like AvalAI/Liara/GapGPT).
      */
     fun buildDirectOkHttpClient(readTimeoutSec: Long = 60L): OkHttpClient {
-        val logging = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BASIC
-        }
         return OkHttpClient.Builder()
             .proxy(Proxy.NO_PROXY)
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
-            .addInterceptor(logging)
+            .addInterceptor(createRedactingLoggingInterceptor())
             .build()
     }
 
@@ -111,14 +120,11 @@ object ProxyConfigStore {
      */
     fun buildOkHttpClient(context: Context, readTimeoutSec: Long = 90L): OkHttpClient {
         val settings = load(context)
-        val logging = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BASIC
-        }
         val builder = OkHttpClient.Builder()
             .connectTimeout(22, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(90, TimeUnit.SECONDS)
-            .addInterceptor(logging)
+            .addInterceptor(createRedactingLoggingInterceptor())
 
         if (settings.enabled && settings.host.isNotBlank() && settings.port in 1..65535) {
             applyProxyToBuilder(
@@ -150,6 +156,17 @@ object ProxyConfigStore {
         if (username.isNotBlank() && protocol == ProxyProtocol.HTTP) {
             val credential = Credentials.basic(username, password)
             builder.proxyAuthenticator(Authenticator { _, response ->
+                // Guard against infinite 407 retry loops when credentials are rejected
+                if (response.request.header("Proxy-Authorization") != null) {
+                    return@Authenticator null
+                }
+                var priorCount = 0
+                var prior = response.priorResponse
+                while (prior != null) {
+                    priorCount++
+                    prior = prior.priorResponse
+                }
+                if (priorCount >= 2) return@Authenticator null
                 response.request.newBuilder()
                     .header("Proxy-Authorization", credential)
                     .build()
@@ -226,35 +243,71 @@ object ProxyConfigStore {
 
                 var user = ""
                 var pass = ""
-                if (line.contains("@")) {
-                    val authPart = line.substringBefore("@")
-                    line = line.substringAfter("@")
-                    user = authPart.substringBefore(":")
-                    pass = authPart.substringAfter(":", "")
+                if (line.contains("@") && !line.startsWith("[")) {
+                    val atIdx = line.lastIndexOf('@')
+                    val beforeAt = line.substring(0, atIdx)
+                    val afterAt = line.substring(atIdx + 1)
+                    val afterStartsWithBracket = afterAt.startsWith("[")
+                    val afterFirstColonPort = if (!afterStartsWithBracket) {
+                        val afterParts = afterAt.split(":", limit = 3)
+                        afterParts.size >= 2 && afterParts[1].trim().toIntOrNull() in 1..65535
+                    } else {
+                        false
+                    }
+                    val beforeLooksLikeAuth = !beforeAt.contains("]") &&
+                        (beforeAt.count { it == ':' } <= 1 || afterStartsWithBracket || afterFirstColonPort) &&
+                        !beforeAt.split(":", limit = 3).getOrNull(1).orEmpty().let { second ->
+                            second.toIntOrNull() in 1..65535 && beforeAt.count { it == ':' } >= 2
+                        }
+                    if (beforeLooksLikeAuth && (afterStartsWithBracket || afterFirstColonPort)) {
+                        line = afterAt
+                        user = beforeAt.substringBefore(":")
+                        pass = beforeAt.substringAfter(":", "")
+                    }
                 }
 
-                val parts = line.split(":")
-                if (parts.size >= 2) {
-                    val host = parts[0].trim()
-                    val port = parts[1].trim().toIntOrNull()
-                    if (parts.size >= 4 && user.isBlank()) {
-                        user = parts[2].trim()
-                        pass = parts[3].trim()
-                    }
-                    if (host.isNotBlank() && port != null && port in 1..65535) {
-                        val key = "${protocol.id}:$host:$port"
-                        if (seen.add(key)) {
-                            parsed += ProxyBenchmarkCandidate(
-                                protocol = protocol,
-                                host = host,
-                                port = port,
-                                username = user,
-                                password = pass,
-                                sourceLabel = defaultSource,
-                                latencyMs = Long.MAX_VALUE,
-                                reachable = false
-                            )
+                var host = ""
+                var port: Int? = null
+                if (line.startsWith("[")) {
+                    // Bracketed IPv6 literal, e.g. [::1]:10808 or [2001:db8::1]:8080:user:pass
+                    val closeBracket = line.indexOf(']')
+                    if (closeBracket > 1) {
+                        host = line.substring(1, closeBracket).trim()
+                        val rest = line.substring(closeBracket + 1)
+                        if (rest.startsWith(":")) {
+                            val restParts = rest.substring(1).split(":", limit = 3)
+                            port = restParts.getOrNull(0)?.trim()?.toIntOrNull()
+                            if (restParts.size >= 3 && user.isBlank()) {
+                                user = restParts[1].trim()
+                                pass = restParts[2]
+                            }
                         }
+                    }
+                } else {
+                    val parts = line.split(":", limit = 4)
+                    if (parts.size >= 2) {
+                        host = parts[0].trim()
+                        port = parts[1].trim().toIntOrNull()
+                        if (parts.size >= 4 && user.isBlank()) {
+                            user = parts[2].trim()
+                            pass = parts[3]
+                        }
+                    }
+                }
+
+                if (host.isNotBlank() && port != null && port in 1..65535) {
+                    val key = "${protocol.id}:$host:$port"
+                    if (seen.add(key)) {
+                        parsed += ProxyBenchmarkCandidate(
+                            protocol = protocol,
+                            host = host,
+                            port = port,
+                            username = user,
+                            password = pass,
+                            sourceLabel = defaultSource,
+                            latencyMs = Long.MAX_VALUE,
+                            reachable = false
+                        )
                     }
                 }
             }
@@ -419,7 +472,7 @@ object ProxyConfigStore {
                 .build()
             builder.build().newCall(req).execute().use { resp ->
                 val elapsed = System.currentTimeMillis() - startMs
-                val ok = resp.code in 200..499
+                val ok = resp.code in 200..499 && resp.code != 407 && resp.code != 403
                 candidate.copy(reachable = ok, latencyMs = if (ok) elapsed else Long.MAX_VALUE)
             }
         } catch (_: Exception) {

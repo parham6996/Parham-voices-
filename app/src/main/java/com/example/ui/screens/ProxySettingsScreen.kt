@@ -82,8 +82,11 @@ fun ProxySettingsScreen(
     var customListText by remember(currentSettings) { mutableStateOf(currentSettings.customProxyListText) }
     var includePublicPool by remember { mutableStateOf(false) }
 
+    val parsedPortRaw = portText.toIntOrNull()
+    val isPortInvalid = enabled && (parsedPortRaw == null || parsedPortRaw !in 1..65535)
+
     fun buildDraft(): ProxySettings {
-        val parsedPort = portText.toIntOrNull()?.coerceIn(1, 65535) ?: 10808
+        val parsedPort = parsedPortRaw?.coerceIn(1, 65535) ?: 10808
         return ProxySettings(
             enabled = enabled,
             protocol = protocol,
@@ -375,6 +378,12 @@ fun ProxySettingsScreen(
                                 portText = input.filter { it.isDigit() }.take(5)
                             },
                             label = { Text("پورت (Port - مثال: 10808 یا 10809)") },
+                            isError = isPortInvalid,
+                            supportingText = if (isPortInvalid) {
+                                { Text("پورت باید عددی بین ۱ تا ۶۵۵۳۵ باشد.") }
+                            } else {
+                                null
+                            },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             shape = RoundedCornerShape(14.dp),
@@ -462,7 +471,7 @@ fun ProxySettingsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = Icons.Default.CheckCircle,
+                                imageVector = if (success) Icons.Default.CheckCircle else Icons.Default.ErrorOutline,
                                 contentDescription = null,
                                 tint = if (success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
                             )

@@ -156,13 +156,18 @@ class AudioRecorderManager(private val context: Context) {
         _currentLevel.value = 0f
         _peakDb.value = -60f
         timerJob?.cancel()
-        recordingJob?.join()
-
         try {
             audioRecord?.stop()
         } catch (_: Exception) {
         }
-        audioRecord?.release()
+        recordingJob?.let { job ->
+            kotlinx.coroutines.withTimeoutOrNull(2000L) { job.join() }
+            if (job.isActive) job.cancel()
+        }
+        try {
+            audioRecord?.release()
+        } catch (_: Exception) {
+        }
         audioRecord = null
 
         val pcmFile = currentPcmFile ?: return@withContext null
@@ -182,8 +187,12 @@ class AudioRecorderManager(private val context: Context) {
 
     suspend fun importAudioDataset(uri: Uri): Pair<File, Int>? = withContext(Dispatchers.IO) {
         val displayName = queryDisplayName(uri) ?: "imported_${System.currentTimeMillis()}.mp3"
-        val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val destFile = File(samplesDir(), "${System.currentTimeMillis()}_$safeName")
+        val dotIdx = displayName.lastIndexOf('.')
+        val rawBase = if (dotIdx > 0) displayName.substring(0, dotIdx) else displayName
+        val rawExt = if (dotIdx > 0 && dotIdx < displayName.lastIndex) displayName.substring(dotIdx + 1) else "mp3"
+        val safeBase = rawBase.replace(Regex("[^a-zA-Z0-9_-]"), "_").trim('_').ifBlank { "audio_sample" }
+        val safeExt = rawExt.replace(Regex("[^a-zA-Z0-9]"), "").lowercase().ifBlank { "mp3" }
+        val destFile = File(samplesDir(), "${System.currentTimeMillis()}_${safeBase}.$safeExt")
 
         context.contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(destFile).use { output ->
@@ -203,14 +212,18 @@ class AudioRecorderManager(private val context: Context) {
     }
 
     private fun extractDurationSeconds(file: File): Int {
+        val retriever = MediaMetadataRetriever()
         return try {
-            val retriever = MediaMetadataRetriever()
             retriever.setDataSource(file.absolutePath)
             val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            retriever.release()
             (ms / 1000L).toInt().coerceAtLeast(1)
         } catch (_: Exception) {
             1
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -257,9 +270,17 @@ class AudioRecorderManager(private val context: Context) {
         timerJob?.cancel()
         recordingJob?.cancel()
         try {
+            audioRecord?.stop()
+        } catch (_: Exception) {
+        }
+        try {
             audioRecord?.release()
         } catch (_: Exception) {
         }
         audioRecord = null
+        currentPcmFile?.let {
+            if (it.exists()) it.delete()
+        }
+        currentPcmFile = null
     }
 }

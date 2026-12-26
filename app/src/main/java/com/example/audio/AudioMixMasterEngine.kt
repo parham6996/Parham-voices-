@@ -121,13 +121,17 @@ class AudioMixMasterEngine(
                         val v = samples[pos + i]
                         r0 += v * v
                     }
-                    for (lag in minLag..maxLag step 2) {
+                    var dippedBelowZero = false
+                    for (lag in minLag..maxLag) {
                         var corr = 0.0
                         for (i in 0 until winSize - lag step 2) {
                             corr += samples[pos + i] * samples[pos + i + lag]
                         }
                         val normCorr = corr / r0
-                        if (normCorr > bestCorr) {
+                        if (!dippedBelowZero && normCorr < 0.05) {
+                            dippedBelowZero = true
+                        }
+                        if (dippedBelowZero && normCorr > bestCorr) {
                             bestCorr = normCorr
                             bestLag = lag
                         }
@@ -572,7 +576,10 @@ class AudioMixMasterEngine(
         }
 
         extractor.selectTrack(trackIndex)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
+        val mime = format.getString(MediaFormat.KEY_MIME) ?: run {
+            extractor.release()
+            return FloatArray(0)
+        }
         val sourceRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
             format.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
         } else {
@@ -588,51 +595,60 @@ class AudioMixMasterEngine(
         codec.configure(format, null, null, 0)
         codec.start()
 
-        val pcmShorts = ArrayList<Short>(sourceRate * 10)
+        val pcmBytesOut = java.io.ByteArrayOutputStream(sourceRate * 10 * 2)
         val bufferInfo = MediaCodec.BufferInfo()
         var sawInputEos = false
         var sawOutputEos = false
+        var stallCount = 0
+        val outLe = ByteArray(2)
 
         try {
-            while (!sawOutputEos) {
+            while (!sawOutputEos && stallCount < 250) {
+                var madeProgress = false
                 if (!sawInputEos) {
                     val inputIdx = codec.dequeueInputBuffer(10_000)
                     if (inputIdx >= 0) {
-                        val inputBuf = codec.getInputBuffer(inputIdx)!!
-                        val sampleSize = extractor.readSampleData(inputBuf, 0)
-                        if (sampleSize < 0) {
-                            codec.queueInputBuffer(
-                                inputIdx,
-                                0,
-                                0,
-                                0L,
-                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                            )
-                            sawInputEos = true
+                        madeProgress = true
+                        val inputBuf = codec.getInputBuffer(inputIdx)
+                        if (inputBuf != null) {
+                            val sampleSize = extractor.readSampleData(inputBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(
+                                    inputIdx,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                sawInputEos = true
+                            } else {
+                                codec.queueInputBuffer(
+                                    inputIdx,
+                                    0,
+                                    sampleSize,
+                                    extractor.sampleTime.coerceAtLeast(0L),
+                                    0
+                                )
+                                extractor.advance()
+                            }
                         } else {
-                            codec.queueInputBuffer(
-                                inputIdx,
-                                0,
-                                sampleSize,
-                                extractor.sampleTime,
-                                0
-                            )
-                            extractor.advance()
+                            codec.queueInputBuffer(inputIdx, 0, 0, 0L, 0)
                         }
                     }
                 }
 
                 val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000)
                 if (outIdx >= 0) {
-                    val outBuf = codec.getOutputBuffer(outIdx)!!
-                    val chunk = if (bufferInfo.size > 0) {
+                    madeProgress = true
+                    val outBuf = codec.getOutputBuffer(outIdx)
+                    val chunk = if (outBuf != null && bufferInfo.size > 0) {
                         outBuf.position(bufferInfo.offset)
                         outBuf.limit(bufferInfo.offset + bufferInfo.size)
                         ByteArray(bufferInfo.size).also { outBuf.get(it) }
                     } else {
                         ByteArray(0)
                     }
-                    outBuf.clear()
+                    outBuf?.clear()
                     codec.releaseOutputBuffer(outIdx, false)
 
                     val shortBuf = ByteBuffer.wrap(chunk).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
@@ -640,13 +656,16 @@ class AudioMixMasterEngine(
                     shortBuf.get(frameShorts)
 
                     if (channels <= 1) {
-                        for (s in frameShorts) pcmShorts.add(s)
+                        if (chunk.isNotEmpty()) pcmBytesOut.write(chunk)
                     } else {
                         var idx = 0
                         while (idx + channels - 1 < frameShorts.size) {
                             var sum = 0
                             for (c in 0 until channels) sum += frameShorts[idx + c]
-                            pcmShorts.add((sum / channels).toShort())
+                            val mono = (sum / channels).toShort()
+                            outLe[0] = (mono.toInt() and 0xFF).toByte()
+                            outLe[1] = ((mono.toInt() shr 8) and 0xFF).toByte()
+                            pcmBytesOut.write(outLe)
                             idx += channels
                         }
                     }
@@ -654,17 +673,31 @@ class AudioMixMasterEngine(
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         sawOutputEos = true
                     }
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    madeProgress = true
                 }
+                if (madeProgress) stallCount = 0 else stallCount++
             }
         } finally {
-            codec.stop()
-            codec.release()
-            extractor.release()
+            try {
+                codec.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                codec.release()
+            } catch (_: Exception) {
+            }
+            try {
+                extractor.release()
+            } catch (_: Exception) {
+            }
         }
 
-        if (pcmShorts.isEmpty()) return FloatArray(0)
-
-        val monoFloat = FloatArray(pcmShorts.size) { i -> pcmShorts[i] / 32768f }
+        val rawBytes = pcmBytesOut.toByteArray()
+        if (rawBytes.size < 2) return FloatArray(0)
+        val outShorts = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val totalCount = outShorts.remaining()
+        val monoFloat = FloatArray(totalCount) { i -> outShorts.get(i) / 32768f }
         if (sourceRate == targetRate) return monoFloat
 
         val ratio = sourceRate.toDouble() / targetRate.toDouble()

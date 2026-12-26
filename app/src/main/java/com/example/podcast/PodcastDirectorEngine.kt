@@ -127,8 +127,9 @@ class PodcastDirectorEngine(
                         )
                     )
                     val resp = buildElevenLabsApi().textToSpeech(elevenKey, targetElevenVoice, body)
-                    if (resp.isSuccessful && resp.body() != null) {
-                        resp.body()!!.byteStream().use { input ->
+                    val respBody = resp.body()
+                    if (resp.isSuccessful && respBody != null) {
+                        respBody.byteStream().use { input ->
                             FileOutputStream(turnAudioFile).use { out -> input.copyTo(out) }
                         }
                         rendered = turnAudioFile.exists() && turnAudioFile.length() > 500L
@@ -285,51 +286,66 @@ class PodcastDirectorEngine(
             return FloatArray(0)
         }
         extractor.selectTrack(trackIndex)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-        val srcRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else targetRate
-        val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
+        val mime = format.getString(MediaFormat.KEY_MIME) ?: run {
+            extractor.release()
+            return FloatArray(0)
+        }
+        val srcRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000) else targetRate
+        val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1) else 1
 
         val codec = MediaCodec.createDecoderByType(mime)
         codec.configure(format, null, null, 0)
         codec.start()
 
-        val pcmShorts = ArrayList<Short>(srcRate * 4)
+        val pcmBytes = java.io.ByteArrayOutputStream(srcRate * 4)
         val info = MediaCodec.BufferInfo()
         var eosIn = false
         var eosOut = false
+        var stallCount = 0
+        val outLe = ByteArray(2)
         try {
-            while (!eosOut) {
+            while (!eosOut && stallCount < 250) {
+                var madeProgress = false
                 if (!eosIn) {
                     val inIdx = codec.dequeueInputBuffer(8000)
                     if (inIdx >= 0) {
-                        val buf = codec.getInputBuffer(inIdx)!!
-                        val sz = extractor.readSampleData(buf, 0)
-                        if (sz < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            eosIn = true
+                        madeProgress = true
+                        val buf = codec.getInputBuffer(inIdx)
+                        if (buf != null) {
+                            val sz = extractor.readSampleData(buf, 0)
+                            if (sz < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                eosIn = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sz, extractor.sampleTime.coerceAtLeast(0L), 0)
+                                extractor.advance()
+                            }
                         } else {
-                            codec.queueInputBuffer(inIdx, 0, sz, extractor.sampleTime, 0)
-                            extractor.advance()
+                            codec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                         }
                     }
                 }
                 val outIdx = codec.dequeueOutputBuffer(info, 8000)
                 if (outIdx >= 0) {
-                    val outBuf = codec.getOutputBuffer(outIdx)!!
-                    if (info.size > 0) {
+                    madeProgress = true
+                    val outBuf = codec.getOutputBuffer(outIdx)
+                    if (outBuf != null && info.size > 0) {
                         outBuf.position(info.offset)
                         outBuf.limit(info.offset + info.size)
                         val bytes = ByteArray(info.size).also { outBuf.get(it) }
-                        val sb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        val arr = ShortArray(sb.remaining()).also { sb.get(it) }
                         if (channels <= 1) {
-                            arr.forEach { pcmShorts.add(it) }
+                            pcmBytes.write(bytes)
                         } else {
+                            val sb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                            val arr = ShortArray(sb.remaining()).also { sb.get(it) }
                             var i = 0
                             while (i + channels - 1 < arr.size) {
                                 var sum = 0
                                 for (c in 0 until channels) sum += arr[i + c]
-                                pcmShorts.add((sum / channels).toShort())
+                                val avg = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                outLe[0] = (avg and 0xFF).toByte()
+                                outLe[1] = ((avg shr 8) and 0xFF).toByte()
+                                pcmBytes.write(outLe)
                                 i += channels
                             }
                         }
@@ -337,15 +353,27 @@ class PodcastDirectorEngine(
                     codec.releaseOutputBuffer(outIdx, false)
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) eosOut = true
                 }
+                if (madeProgress) stallCount = 0 else stallCount++
             }
         } finally {
-            codec.stop()
-            codec.release()
-            extractor.release()
+            try {
+                codec.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                codec.release()
+            } catch (_: Exception) {
+            }
+            try {
+                extractor.release()
+            } catch (_: Exception) {
+            }
         }
 
-        if (pcmShorts.isEmpty()) return FloatArray(0)
-        val floats = FloatArray(pcmShorts.size) { pcmShorts[it] / 32768f }
+        val rawBytes = pcmBytes.toByteArray()
+        if (rawBytes.size < 2) return FloatArray(0)
+        val sb = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val floats = FloatArray(sb.remaining()) { sb.get() / 32768f }
         if (srcRate == targetRate) return floats
         val ratio = srcRate.toDouble() / targetRate.toDouble()
         val outLen = (floats.size / ratio).toInt().coerceAtLeast(1)
